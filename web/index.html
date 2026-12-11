@@ -48,6 +48,8 @@
   .pane.split.focus::after { opacity: .6; }
   /* Keeps text off the frame and the first row below the name. The fit addon subtracts this padding. */
   .pane.split .xterm { padding: calc(14px * var(--ui)) 4px 2px; }
+  /* That padding uncovers xterm.js's viewport: hide its native scrollbar (xterm.js draws its own) and its black fill. */
+  .pane .xterm .xterm-viewport { scrollbar-width: none; background-color: transparent; }
   .pane .plabel { position: absolute; top: 0; right: 4px; z-index: 6; font: calc(11px * var(--ui))/calc(14px * var(--ui)) "Cascadia Mono", Consolas, monospace;
                   color: var(--fg); opacity: .55; pointer-events: none; white-space: nowrap; }
   .pane.empty { display: flex; align-items: center; justify-content: center; text-align: center; white-space: pre; color: var(--fg);
