@@ -21,12 +21,17 @@ pull request which suites you ran and which you did not.
 ## Ground rules
 
 - **Real PowerShell, real ConPTY.** Do not emulate the shell or alter what programs inside it see.
-- **No F-keys** for default hotkeys (many keyboards lack them). Every hotkey needs at least one modifier.
+- **No F-keys** for default hotkeys (many keyboards lack them). Every hotkey needs Ctrl, Alt or Win (Shift alone is refused: it would take every capital letter).
 - **US keyboard layout** is the supported layout for now; other layouts are listed in the known gaps.
 - **Test code stays out of the product.** Scenarios and injectors live in `src/harness.rs` behind
   `--features harness`; `scripts/test-all.ps1` checks that a normal build contains none of it.
 - **No input injection into other programs and no keyboard hooks.** Global keys use `RegisterHotKey` only.
 - **Keep the UI local.** The page is embedded in the exe, served from memory, with no remote sources.
+- **CI must stay green.** It builds the release (with `npm ci` and `cargo --locked`) and the harness, runs `cargo clippy -D warnings` on both,
+  the unit and property tests and the `static` suite (which also checks the exe's exploit mitigations and that it loads DLLs from System32
+  only), and a weekly advisories job (`npm audit`, `cargo audit`).
+- **Every embedded dependency needs a licence notice.** `npm run build` collects them into the exe; a crate or package without an MIT
+  licence stops the build until it is looked at.
 
 ## Keep the record honest
 

@@ -15,11 +15,18 @@ What it touches (read before running):
   * `ui`, `clickfocus`, `autotest`, `clipboard`, `hideshow` send real hotkeys (Ctrl+Alt+<letter>) and some
     use real mouse/keyboard input, so do not use the keyboard or mouse while they run. The mouse is put back.
   * `clipboard` temporarily replaces the clipboard TEXT (and restores it afterwards).
-  * `config` and `release` run the normal build against the real settings folder; an existing config.json is
-    backed up and restored (or removed if none existed).
+  * `config` and `release` run the normal build against the real settings folder. Your config.json, session.json and hudshell.log
+    are first copied to the git-ignored `.claude\scratch-archive` folder, the app then starts from an empty state, and everything is put
+    back afterwards (or removed if it did not exist). A copy that an interrupted run left there is put back at the next start.
   * `real` sends real prompts through Claude Code and Codex in -Sandbox (uses a little of your usage).
+  * The taskbar suites (`tbmulti`, `everything`, `remaining`, `hardware`, and the leftover recovery at the start of a run) RESTART WINDOWS EXPLORER:
+    the taskbar and the desktop disappear for a few seconds and every open File Explorer window is closed (folders are opened again,
+    but a copy, move or delete that is running in a File Explorer window is INTERRUPTED). Finish those before you start such a run.
+  * `everything`, `finale`, `sleepresume` put the computer to sleep (forced) only when HUDSHELL_HW_SLEEP_OK=1 is set, like `hardware`.
+  * Only the HUDshell processes started by this run are stopped. Preflight stops the run when it finds another copy.
 Needs: `npm run build` done, harness build (`cargo build --features harness`) and a release build
-(`scripts\build-release.ps1`). Results are printed as a table; exit code is the number of failures.
+(`scripts\build-release.ps1`). Results are printed as a table.
+Exit code: the number of failed checks (at most 199); 200 = the preflight stopped the run before anything was tested.
 #>
 param(
   [string[]]$Suite = @('all'),
@@ -33,19 +40,28 @@ $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 $dbg = Join-Path $root 'target\debug\hudshell.exe'
 $rel = Join-Path $root 'target\release\hudshell.exe'
+# The harness build writes its log to a path compiled into the binary (<the checkout it was built in>\hudshell-test.log). A debug exe built in another
+# checkout therefore writes somewhere this script never reads, and every "nothing was logged" check would pass on an empty log: Run-Scenario checks
+# that every scenario adds lines here and fails the run if it does not.
 $log = Join-Path $root 'hudshell-test.log'
-# The app appends to this log and never truncates it, and every check reads it in full: start each run with a fresh one
-# (the previous run's log is kept as hudshell-test.log.old, which git ignores).
-try { if (Test-Path -LiteralPath $log) { Move-Item -LiteralPath $log -Destination "$log.old" -Force -ErrorAction Stop } } catch { Write-Host "note: could not set the old test log aside: $_" }
+# Where backups of the person's settings live while a test uses them (git-ignored). A file left here means an earlier run was stopped: it is put back at the next start.
+$archive = Join-Path $root '.claude\scratch-archive'
 $prodLog = Join-Path $env:LOCALAPPDATA 'HUDshell\hudshell.log'
 $cfgDir = Join-Path $env:APPDATA 'HUDshell'
 $cfgPath = Join-Path $cfgDir 'config.json'
+$sessionPath = Join-Path $cfgDir 'session.json'
+# Backups of the person's real settings while the release/config suites run. The marker file is written last and says which of config.json and
+# session.json existed ("config:present", "session:absent"); it is deleted only after the settings are back and verified.
+$script:CfgBackupFile = Join-Path $archive 'config-backup.json'
+$script:SessionBackupFile = Join-Path $archive 'session-backup.json'
+$script:CfgBackupMarker = Join-Path $archive 'config-backup.txt'
+$script:CfgExtrasDir = Join-Path $archive 'config-extras'
+$script:ProdLogBackup = Join-Path $archive 'hudshell-log-backup.log'
+$script:StartedPids = @{}
 $scratch = Join-Path ([IO.Path]::GetTempPath()) ('hudshell-tests-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
-New-Item -ItemType Directory -Force $scratch | Out-Null
-$env:HUDSHELL_TEST_DIR = $scratch
-if ($Sandbox) { $env:HUDSHELL_SANDBOX = $Sandbox } else { $env:HUDSHELL_SANDBOX = $scratch }
 $Suite = @($Suite | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 $want = if ($Suite -contains 'all') { @('static', 'keys', 'width', 'hideshow', 'clickfocus', 'clipboard', 'autotest', 'ui', 'scrollback', 'ghost', 'attention', 'policy', 'place', 'dpi', 'text', 'reload', 'restore', 'recover', 'windows', 'winrestore', 'winmove', 'costwin', 'tileoff', 'tabsedit', 'tabsui', 'gamepos', 'exclguard', 'altmove', 'wvbounds', 'qol', 'sessions', 'shells', 'layout', 'input', 'snap', 'windowsnap', 'kbd', 'cost', 'release', 'config', 'soak') + $(if ($Sandbox) { 'real' } else { @() }) } else { $Suite }
+$hasDesktopSuites = @($want | Where-Object { $_ -ne 'static' }).Count -gt 0
 
 $script:R = New-Object System.Collections.Generic.List[object]
 # Appended to every check name while a suite runs a second time on another monitor.
@@ -68,7 +84,10 @@ function Invoke-Suite([string]$name, [scriptblock]$body) {
   try { & $body } catch { Check $name 'suite finished without stopping' $false "$_" }
   $n = $Error.Count - $err0
   $new = if ($n -gt 0) { @($Error[0..($n - 1)]) } else { @() }
-  $bugs = @($new | Where-Object { $_.FullyQualifiedErrorId -match '^(InvokeMethodOnNull|NullArray|PropertyNotFoundStrict|VariableIsUndefined)' })
+  # Also a command that does not exist (a typo in a helper name), a failed cast and an index out of range. File-not-found errors are not listed: they are also
+  # raised on purpose by -ErrorAction SilentlyContinue calls (which still land in $Error), so the helpers that read files (Read-CfgText, Test-ConfigRestored)
+  # return a value instead of failing.
+  $bugs = @($new | Where-Object { $_.FullyQualifiedErrorId -match '^(InvokeMethodOnNull|NullArray|PropertyNotFoundStrict|VariableIsUndefined|InvalidCast|CommandNotFoundException|ArgumentOutOfRange|DivideByZero)' })
   if ($bugs.Count) {
     $what = ($bugs | Select-Object -First 3 | ForEach-Object { "line $($_.InvocationInfo.ScriptLineNumber): $($_.Exception.Message)" }) -join '; '
     Check $name 'no check was lost to a script error' $false $what
@@ -120,11 +139,12 @@ public static class GT {
   public static void MouseDown() { mouse_event(0x2,0,0,0,UIntPtr.Zero); }
   public static void MouseUp() { mouse_event(0x4,0,0,0,UIntPtr.Zero); }
   public static Point Origin(IntPtr h) { RECT r; GetWindowRect(h, out r); return new Point(r.L, r.T); }
-  public static IntPtr Find(uint pid) { IntPtr found = IntPtr.Zero; EnumWindows((h,l)=>{ uint p; GetWindowThreadProcessId(h,out p); if(p==pid){ var sb=new StringBuilder(64); GetClassName(h,sb,64); if(sb.ToString().ToLower().Contains("hudshell")){found=h; return false;} } return true; }, IntPtr.Zero); return found; }
+  public static IntPtr Find(uint pid) { IntPtr found = IntPtr.Zero; EnumWindows((h,l)=>{ uint p; GetWindowThreadProcessId(h,out p); if(p==pid){ var sb=new StringBuilder(64); GetClassName(h,sb,64); if(sb.ToString().ToLowerInvariant().Contains("hudshell")){found=h; return false;} } return true; }, IntPtr.Zero); return found; }
   public static int Alpha(IntPtr h) { uint k; byte a; uint f; GetLayeredWindowAttributes(h,out k,out a,out f); return a; }
   public static bool IsFg(IntPtr h) { return GetForegroundWindow() == h; }
   // ---- keyboard layouts: loaded into HUDshell's own input threads only (never the user's language list) ----
-  public static IntPtr LoadLayout(string klid) { return LoadKeyboardLayout(klid, 0); }
+  // KLF_NOTELLSHELL (0x80): the shell (language switcher) is not told about the layout this script loads; the tests that load layouts unload them again.
+  public static IntPtr LoadLayout(string klid) { return LoadKeyboardLayout(klid, 0x80); }
   public static IntPtr FocusHwnd() { var g = new GTI(); g.cb = Marshal.SizeOf(typeof(GTI)); GetGUIThreadInfo(0, ref g); return g.focus; }
   public static long FocusLayout() { IntPtr f = FocusHwnd(); if (f == IntPtr.Zero) return 0; uint p; uint t = GetWindowThreadProcessId(f, out p); return GetKeyboardLayout(t).ToInt64() & 0xFFFFFFFF; }
   // WM_INPUTLANGCHANGEREQUEST (0x50) to the window that has the keyboard focus, as the language bar would send it.
@@ -177,17 +197,18 @@ Add-Type -TypeDefinition @'
 using System; using System.Collections.Generic; using System.Runtime.InteropServices;
 public static class MON {
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
-  [StructLayout(LayoutKind.Sequential)] public struct MI { public int cb; public RECT mon; public RECT work; public uint flags; }
+  // MONITORINFOEXW: the device name (\\.\DISPLAYn) is what the display-scaling code uses to find a screen again after Windows moved it.
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct MI { public int cb; public RECT mon; public RECT work; public uint flags; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dev; }
   delegate bool Proc(IntPtr m, IntPtr dc, ref RECT r, IntPtr d);
   [DllImport("user32.dll")] static extern bool EnumDisplayMonitors(IntPtr dc, IntPtr clip, Proc p, IntPtr d);
-  [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr m, ref MI mi);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool GetMonitorInfo(IntPtr m, ref MI mi);
   [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr m, int type, out uint x, out uint y);
   public static List<string> All() {
     var l = new List<string>();
     EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (IntPtr m, IntPtr dc, ref RECT r, IntPtr d) => {
       var mi = new MI(); mi.cb = Marshal.SizeOf(typeof(MI)); GetMonitorInfo(m, ref mi);
       uint x, y; GetDpiForMonitor(m, 0, out x, out y);
-      l.Add(string.Format("{0},{1},{2},{3},{4},{5},{6},{7},{8},{9}", mi.mon.L, mi.mon.T, mi.mon.R, mi.mon.B, mi.work.L, mi.work.T, mi.work.R, mi.work.B, x, (mi.flags & 1) != 0 ? 1 : 0));
+      l.Add(string.Format("{0},{1},{2},{3},{4},{5},{6},{7},{8},{9},{10}", mi.mon.L, mi.mon.T, mi.mon.R, mi.mon.B, mi.work.L, mi.work.T, mi.work.R, mi.work.B, x, (mi.flags & 1) != 0 ? 1 : 0, mi.dev));
       return true; }, IntPtr.Zero);
     return l;
   }
@@ -197,7 +218,7 @@ public static class MON {
 function Get-Monitors {
   foreach ($s in [MON]::All()) {
     $v = $s -split ','
-    [pscustomobject]@{ L = [int]$v[0]; T = [int]$v[1]; R = [int]$v[2]; B = [int]$v[3]; WL = [int]$v[4]; WT = [int]$v[5]; WR = [int]$v[6]; WB = [int]$v[7]; Dpi = [int]$v[8]; Primary = ($v[9] -eq '1') }
+    [pscustomobject]@{ L = [int]$v[0]; T = [int]$v[1]; R = [int]$v[2]; B = [int]$v[3]; WL = [int]$v[4]; WT = [int]$v[5]; WR = [int]$v[6]; WB = [int]$v[7]; Dpi = [int]$v[8]; Primary = ($v[9] -eq '1'); Name = [string]$v[10] }
   }
 }
 # A monitor with a different scaling from the primary one (and big enough to test on), or $null.
@@ -208,11 +229,13 @@ function Alt-Monitor {
   return ($m | Where-Object { -not $_.Primary -and $_.Dpi -ne $p.Dpi -and ($_.WR - $_.WL) -ge 1000 -and ($_.WB - $_.WT) -ge 600 } | Select-Object -First 1)
 }
 
-# The HUDshell processes that belong to the tests: started from this repository's build folders or from the run's scratch folder.
-# Any other hudshell.exe is the person's own copy: it is never stopped here (Preflight reports it).
+# Identify processes started by this run. The start time prevents a reused process ID from matching.
 function Test-HUDshellProcesses {
-  $roots = @($root, $scratch) | ForEach-Object { $_.TrimEnd('\') + '\' }
-  @(Get-Process hudshell -ErrorAction SilentlyContinue | Where-Object { $p = $_.Path; $p -and @($roots | Where-Object { $p.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0 })
+  @(Get-Process hudshell -ErrorAction SilentlyContinue | Where-Object {
+    if ($script:StartedPids.ContainsKey([int]$_.Id)) {
+      try { $script:StartedPids[[int]$_.Id] -eq $_.StartTime } catch { $false }
+    }
+  })
 }
 function Other-HUDshellProcesses {
   $mine = @(Test-HUDshellProcesses | ForEach-Object { $_.Id })
@@ -242,9 +265,27 @@ function Strip($l) { $l -replace '^\d+ ', '' }
 function Start-App([string]$exe, [string[]]$argv = @()) {
   # The launch is the same Start-Process as before (a different launch changed the window focus order in the keys suite); an argument with a space or a
   # quote in it, or an empty one, is quoted first.
-  $quoted = @($argv | ForEach-Object { if ($_ -eq '' -or $_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } })
-  if ($quoted.Count -eq 0) { return Start-Process $exe -PassThru }
-  return Start-Process $exe -ArgumentList $quoted -PassThru
+  $quoted = @($argv | ForEach-Object {
+    if ($_ -eq '' -or $_ -match '[\s"]') {
+      # A literal quote needs an escape, and preceding backslashes must be doubled. Double
+      # trailing backslashes too so they cannot escape the quote that ends this argument.
+      $escaped = $_ -creplace '(\\*)"', '$1$1\"' -creplace '(\\+)\z', '$1$1'
+      '"' + $escaped + '"'
+    } else { $_ }
+  })
+  $proc = if ($quoted.Count -eq 0) { Start-Process $exe -PassThru } else { Start-Process $exe -ArgumentList $quoted -PassThru }
+  # remembered so that Stop-HUDshell stops exactly the processes this script started (and nothing else from the same folder)
+  try { if ($proc) { $script:StartedPids[[int]$proc.Id] = $proc.StartTime } } catch { }
+  return $proc
+}
+# Waits (up to $timeoutSec) until the process has a HUDshell window, then lets it settle; returns the window handle, or zero when there was none.
+# Replaces fixed sleeps: a cold start of the web view after a reboot or a virus scan can take much longer than a fixed wait.
+function Wait-AppWindow($proc, [int]$timeoutSec = 60, [int]$settleSec = 3) {
+  $win = [IntPtr]::Zero
+  $null = Wait-Until { $proc.HasExited -or ([GT]::Find([uint32]$proc.Id) -ne [IntPtr]::Zero) } $timeoutSec
+  if (-not $proc.HasExited) { $win = [GT]::Find([uint32]$proc.Id) }
+  if ($win -ne [IntPtr]::Zero -and $settleSec -gt 0) { Start-Sleep $settleSec }
+  return $win
 }
 # Runs a harness scenario and returns the log lines it produced.
 function Run-Scenario([string[]]$argv, [int]$timeoutMs = 120000) {
@@ -255,7 +296,16 @@ function Run-Scenario([string[]]$argv, [int]$timeoutMs = 120000) {
   $timedOut = -not $p.HasExited
   if ($timedOut) { Stop-Process -Id $p.Id -Force }
   $run = @(Cut $log $n)
-  if ($timedOut) { Warn 'harness' ("scenario " + ($argv -join ' ') + " did not finish in time") }
+  # A scenario that did not finish is a failure, not a warning: every check that expects "nothing in the log" would otherwise pass on a cut-short run.
+  $scenario = 'scenario ' + ($argv -join ' ')
+  if ($timedOut) {
+    Check 'harness' "$scenario finished in time" $false "it was stopped after $([int]($timeoutMs / 1000)) s"
+  } elseif ($p.ExitCode -ne 0) {
+    Check 'harness' "$scenario exited successfully" $false "exit code $($p.ExitCode)"
+  } elseif ($run.Count -eq 0) {
+    # A stale log alone does not prove this process wrote to it.
+    Check 'harness' "$scenario appended to the harness log" $false "no new lines in $log; check that target\debug\hudshell.exe was built in this checkout"
+  }
   return , $run
 }
 # The index of the "DUMP label=<label>" request line in a log slice (the first one, or the last with -Last), or -1. The label is matched literally.
@@ -296,14 +346,13 @@ function Suite-Static {
   Write-Host "=== static ==="
   # Nothing to check without the files that are checked: fail at once, never pass on missing input.
   foreach ($f in $rel, $dbg) { if (-not (Test-Path -LiteralPath $f)) { Check 'static' "exe exists: $f" $false 'build it first (scripts\build-release.ps1, cargo build --features harness)'; return } }
-  $o = & cargo test 2>&1 | ForEach-Object { $_.ToString() }; $cargoOk = ($LASTEXITCODE -eq 0)
+  $o = & cargo test --locked 2>&1 | ForEach-Object { $_.ToString() }; $cargoOk = ($LASTEXITCODE -eq 0)
   $line = ($o | Select-String 'test result:' | Select-Object -First 1)
   # name the failing tests in the result (the summary line alone does not say which one failed)
   $failedTests = @($o | Where-Object { $_ -match '^test .* \.\.\. FAILED' } | ForEach-Object { ($_ -replace '^test ', '') -replace ' \.\.\. FAILED.*', '' })
   $why = if ($failedTests.Count -gt 0) { ' | failed: ' + ($failedTests -join ', ') } else { '' }
   $summary = if ($line) { $line.ToString().Trim() } else { 'no test summary (did it compile?)' }
   Check 'static' 'cargo unit tests' ($cargoOk -and $line -and $line.ToString() -match 'ok\. \d+ passed; 0 failed') ($summary + $why)
-  Stop-HUDshell
   try { $b = [IO.File]::ReadAllBytes($rel) } catch { Check 'static' 'release exe can be read' $false "$_"; return }
   $ascii = [Text.Encoding]::ASCII.GetString($b); $uni = [Text.Encoding]::Unicode.GetString($b)
   function InExe($s) { $ascii.Contains($s) -or $uni.Contains($s) }
@@ -315,6 +364,18 @@ function Suite-Static {
   foreach ($s in @($env:USERNAME, $env:USERPROFILE, $root)) {
     if ($s) { Check 'static' "release exe has no build-machine string '$s'" (-not (InExe $s)) }
   }
+  # Exploit mitigations and DLL loading (PE headers): ASLR, DEP, Control Flow Guard, imports only from System32, no C runtime DLL to plant.
+  $pe = [BitConverter]::ToInt32($b, 0x3C); $opt = $pe + 24
+  $dllChar = [BitConverter]::ToUInt16($b, $opt + 70)
+  Check 'static' 'release exe has ASLR (high entropy), DEP and Control Flow Guard' ((($dllChar -band 0x20) -ne 0) -and (($dllChar -band 0x40) -ne 0) -and (($dllChar -band 0x100) -ne 0) -and (($dllChar -band 0x4000) -ne 0)) ('DllCharacteristics 0x{0:X}' -f $dllChar)
+  $nsec = [BitConverter]::ToUInt16($b, $pe + 6); $optSize = [BitConverter]::ToUInt16($b, $pe + 20)
+  $lcRva = [BitConverter]::ToUInt32($b, $opt + 112 + 8 * 10); $dlf = $null
+  for ($i = 0; $i -lt $nsec; $i++) {
+    $so = $opt + $optSize + 40 * $i; $va = [BitConverter]::ToUInt32($b, $so + 12); $vs = [Math]::Max([BitConverter]::ToUInt32($b, $so + 8), [BitConverter]::ToUInt32($b, $so + 16)); $raw = [BitConverter]::ToUInt32($b, $so + 20)
+    if ($lcRva -ge $va -and $lcRva -lt $va + $vs) { $dlf = [BitConverter]::ToUInt16($b, [int]($lcRva - $va + $raw) + 0x4E) }
+  }
+  Check 'static' 'release exe loads its imports from System32 only (DependentLoadFlags 0x800)' ($dlf -eq 0x800) ('DependentLoadFlags ' + $(if ($null -eq $dlf) { 'not found' } else { '0x{0:X}' -f $dlf }))
+  Check 'static' 'release exe does not need the Visual C++ runtime DLLs (static CRT)' (-not ((InExe 'VCRUNTIME140.dll') -or (InExe 'vcruntime140.dll') -or (InExe 'api-ms-win-crt-')))
   # any user folder at all (not only this machine's), in either spelling of the separator
   Check 'static' 'release exe has no user-folder path (Users\ or Users/)' (-not ((InExe 'Users\') -or (InExe 'Users/') -or (InExe 'users\')))
   # Debug (harness) binary must have the harness; sanity check the feature split really differs.
@@ -325,7 +386,7 @@ function Suite-Static {
   $exeText = $lat.GetString($b)
   $dist = Join-Path $root 'web\dist'
   $bad = @()
-  foreach ($f in 'index.html', 'app.js', 'xterm.js', 'xterm.css', 'addon-fit.js', 'addon-serialize.js', 'addon-unicode11.js', 'addon-unicode-graphemes.js') {
+  foreach ($f in 'index.html', 'app.js', 'xterm.js', 'xterm.css', 'addon-fit.js', 'addon-serialize.js', 'addon-unicode11.js', 'addon-unicode-graphemes.js', 'notices.txt') {
     $path = Join-Path $dist $f
     if (-not (Test-Path -LiteralPath $path)) { $bad += "$f (missing)"; continue }
     $bytes = [IO.File]::ReadAllBytes($path)
@@ -376,7 +437,11 @@ function Suite-ClickFocus {
   try { $run = Run-Scenario @('--term', '--autotest', '--clickfocus', '--delay', '10') 120000 } finally { [GT]::RestoreCursor() }
   $h = @($run | Where-Object { $_ -match 'HIT-TEST' })
   Check 'clickfocus' 'hit tests (click-through vs interactive)' (@($h | Where-Object { $_ -match '-> PASS' }).Count -ge 4 -and @($h | Where-Object { $_ -match '-> FAIL' }).Count -eq 0) ("pass=" + @($h | Where-Object { $_ -match '-> PASS' }).Count + " fail=" + @($h | Where-Object { $_ -match '-> FAIL' }).Count)
-  Check 'clickfocus' 'a real click on the interactive terminal took focus' (@($run | Where-Object { $_ -match 'click on the interactive terminal' }).Count -ge 1)
+  # The log line "click on the interactive terminal" is only the REQUEST for the keyboard; what counts is the result the grab logs right after it.
+  $ci = -1; for ($k = 0; $k -lt $run.Count; $k++) { if ($run[$k] -match 'click on the interactive terminal') { $ci = $k; break } }
+  $tookFocus = $false
+  if ($ci -ge 0) { for ($k = $ci + 1; $k -lt [Math]::Min($run.Count, $ci + 10); $k++) { if ($run[$k] -match 'foreground==HUDshell: true') { $tookFocus = $true; break } } }
+  Check 'clickfocus' 'a real click on the interactive terminal took focus' $tookFocus $(if ($ci -lt 0) { 'the click was never seen' } else { '' })
   Check 'clickfocus' 'grab/release cycles reached the foreground' (@($run | Where-Object { $_ -match 'foreground==HUDshell: true' }).Count -ge 2)
 }
 function GTSave { [GT]::SaveCursor() }
@@ -428,8 +493,10 @@ function Suite-Clipboard {
     $cp = @($run | Where-Object { $_ -match 'copy to clipboard' })
     Check 'clipboard' 'Ctrl+Shift+C reported a copy with no error' ($cp.Count -ge 1 -and ($cp -join ' ') -notmatch 'error')
     $now = ''
-    try { $now = Get-Clipboard -Raw } catch { }
-    Check 'clipboard' 'clipboard now holds the selected screen text' ($now -match 'CLIPBOARD-PASTE-OK')
+    try { $now = [string](Get-Clipboard -Raw) } catch { }
+    # The clipboard held 'echo CLIPBOARD-PASTE-OK' before the run, so a match on that word alone would also pass when the copy did nothing. After a real copy it holds
+    # the whole selected screen: more than the sentinel, with the prompt in it.
+    Check 'clipboard' 'clipboard now holds the selected screen text' (($now -match 'CLIPBOARD-PASTE-OK') -and ($now.Trim() -ne 'echo CLIPBOARD-PASTE-OK') -and ($now -match 'PS ')) ("clipboard " + $now.Length + " chars")
   } finally {
     Restore-Clip $had
   }
@@ -449,7 +516,9 @@ function Suite-Autotest {
     $skipped = @($run | Where-Object { $_ -match 'SKIP' -and $_ -match $prog }).Count -gt 0
     $start = (@(Get-Dump $run "$prog-start") -join "`n")
     if ($start.Trim().Length -lt 20) { Warn 'autotest' "$prog start screen empty (not installed?)"; continue }
-    Check 'autotest' "$prog started and drew its screen" ($start -match $prog)
+    # The typed command line ("claude") and the shell's "not recognized" error both contain the program name: the screen must also have more than a few lines of text and no such error.
+    $drawn = @($start -split "`n" | Where-Object { $_.Trim() }).Count
+    Check 'autotest' "$prog started and drew its screen" (($start -match $prog) -and ($start -notmatch 'not recognized|is not the name of|CommandNotFound|cannot be found') -and $drawn -ge 4) "$drawn text lines"
     Check 'autotest' "$prog exited back to the PowerShell prompt" (Dump-Has $run "$prog-exited" 'PS ') ''
     $uS = Get-Ui $run "$prog-start"; $uE = Get-Ui $run "$prog-exited2"
     $label0 = if ($uS -and $uS.labels) { @($uS.labels)[0] } else { '' }
@@ -462,8 +531,13 @@ function Suite-Autotest {
   Check 'autotest' 'click-through hit tests' ($h.Count -ge 3 -and @($h | Where-Object { $_ -match '-> FAIL' }).Count -eq 0) ("tests " + $h.Count)
   foreach ($ph in 'baseline', 'passive-keyboard', 'claude', 'codex') {
     $s = $run | Where-Object { $_ -match "phase ${ph}: \d+ foreground change" } | Select-Object -First 1
+    # The watchdog summary lists only phases that had foreground changes: once the summary itself was logged, a phase without a line
+    # had none (nothing stolen). Without the summary the run was cut short, which is not "nothing was stolen".
+    $summaryLogged = @($run | Where-Object { $_ -match 'FOREGROUND WATCHDOG SUMMARY' }).Count -gt 0
     if ($s -and $s -match '(\d+) to HUDshell') { Check 'autotest' "no focus stolen in phase '$ph'" ([int]$Matches[1] -eq 0) (Strip $s) }
-    else { Check 'autotest' "no focus stolen in phase '$ph'" $true 'no foreground changes recorded' }
+    elseif ($summaryLogged) { Check 'autotest' "no focus stolen in phase '$ph'" $true 'no foreground changes in this phase' }
+    elseif ($ph -in 'baseline', 'passive-keyboard') { Check 'autotest' "no focus stolen in phase '$ph'" $false 'the watchdog summary was never logged (the run was cut short)' }
+    else { Warn 'autotest' "no focus summary for phase '$ph' (the watchdog summary was never logged)" }
   }
 }
 
@@ -475,9 +549,10 @@ function Suite-Ui {
   try {
     $n = LineCount $log
     $p = Start-App $dbg ('--idle')
-    Start-Sleep 6
-    $h = [GT]::Find([uint32]$p.Id)
+    $h = Wait-AppWindow $p 60 4
     Check 'ui' 'window found' ($h -ne [IntPtr]::Zero)
+    # Without the window nothing below can mean anything, and the clicks further down go to fixed screen coordinates: stop here.
+    if ($h -eq [IntPtr]::Zero) { return }
     Check 'ui' 'starts fully opaque' ([GT]::Alpha($h) -eq 255) ([GT]::Alpha($h))
     function Press($vk, $c) { for ($i = 0; $i -lt $c; $i++) { [GT]::Hotkey($vk); Start-Sleep -Milliseconds 400 } }
     $LB = 0xDB; $RB = 0xDD
@@ -524,6 +599,8 @@ function Suite-Ui {
     Check 'ui' 'Ctrl+Alt+Z zooms and unzooms, and the window never took focus' ((@($ll | Where-Object { $_ -match 'zoom on' }).Count -eq 1) -and (@($ll | Where-Object { $_ -match 'zoom off' }).Count -eq 1) -and -not [GT]::IsFg($h))
     [GT]::Hotkey(0x53); Start-Sleep -Milliseconds 1500
     Check 'ui' 'Ctrl+Alt+S opens the panel and takes keyboard focus' ([GT]::IsFg($h))
+    # The keys and clicks below only make sense (and are only safe) while HUDshell holds the keyboard: otherwise they would go to another program.
+    if (-not [GT]::IsFg($h)) { return }
     [GT]::Key(0x25); [GT]::Key(0x25); Start-Sleep -Milliseconds 700
     Check 'ui' 'Left x2 lowers opacity by 10%' ([GT]::Alpha($h) -eq 229) ([GT]::Alpha($h))
     [GT]::Key(0x28); [GT]::Key(0x28); Start-Sleep -Milliseconds 700
@@ -540,7 +617,13 @@ function Suite-Ui {
     Check 'ui' "the ' and ; keys raise and lower the line height by 5 (100 -> 105 -> 100)" ((@($pl | Where-Object { $_ -match 'line height -> 105% \(settings panel\)' }).Count -eq 1) -and (@($pl | Where-Object { $_ -match 'line height -> 100% \(settings panel\)' }).Count -eq 1))
     Check 'ui' 'the m and n keys raise and lower the letter spacing by 1 px (0 -> 1 -> 0)' ((@($pl | Where-Object { $_ -match 'letter spacing -> 1 px \(settings panel\)' }).Count -eq 1) -and (@($pl | Where-Object { $_ -match 'letter spacing -> 0 px \(settings panel\)' }).Count -eq 1))
     $o = [GT]::Origin($h); $ox = $o.X; $oy = $o.Y
-    function Click($x, $y) { [GT]::MoveTo($ox + $x, $oy + $y); Start-Sleep -Milliseconds 250; [GT]::MouseDown(); Start-Sleep -Milliseconds 120; [GT]::MouseUp(); Start-Sleep -Milliseconds 600 }
+    # A click is only made when the window under that point is HUDshell's own (the offsets are for a window of the usual size): never into another program.
+    $script:uiClickSkipped = 0
+    function OverApp($x, $y) { [int][GT]::PidAt([int]($ox + $x), [int]($oy + $y)) -eq $p.Id }
+    function Click($x, $y) {
+      if (-not (OverApp $x $y)) { $script:uiClickSkipped++; Warn 'ui' "a click at $x,$y was not made: the window under that point is not HUDshell's"; return }
+      [GT]::MoveTo($ox + $x, $oy + $y); Start-Sleep -Milliseconds 250; [GT]::MouseDown(); Start-Sleep -Milliseconds 120; [GT]::MouseUp(); Start-Sleep -Milliseconds 600
+    }
     $cw = 8.4; $b0 = 327; $by = 82
     $before = [GT]::Alpha($h)
     Click ([int]($b0 + 4.5 * $cw)) $by
@@ -549,9 +632,11 @@ function Suite-Ui {
     Click ([int]($b0 + 16.5 * $cw)) $by
     $a2 = [GT]::Alpha($h)
     Check 'ui' 'mouse click further right raises it' ($a2 -gt $a1) "$a1 -> $a2"
-    [GT]::MoveTo($ox + [int]($b0 + 2.5 * $cw), $oy + $by); Start-Sleep -Milliseconds 250; [GT]::MouseDown(); Start-Sleep -Milliseconds 150
-    for ($i = 0; $i -le 12; $i++) { [GT]::MoveTo($ox + [int]($b0 + (2.5 + $i) * $cw), $oy + $by); Start-Sleep -Milliseconds 60 }
-    [GT]::MouseUp(); Start-Sleep -Milliseconds 700
+    if (OverApp ([int]($b0 + 2.5 * $cw)) $by) {
+      [GT]::MoveTo($ox + [int]($b0 + 2.5 * $cw), $oy + $by); Start-Sleep -Milliseconds 250; [GT]::MouseDown(); Start-Sleep -Milliseconds 150
+      for ($i = 0; $i -le 12; $i++) { [GT]::MoveTo($ox + [int]($b0 + (2.5 + $i) * $cw), $oy + $by); Start-Sleep -Milliseconds 60 }
+      [GT]::MouseUp(); Start-Sleep -Milliseconds 700
+    } else { Warn 'ui' 'the drag was not made: the window under the start point is not HUDshell''s' }
     $a3 = [GT]::Alpha($h)
     Check 'ui' 'dragging across the bar changes the value' ($a3 -gt 150) "after drag alpha $a3"
     $t0 = @(Cut $log $n | Where-Object { $_ -match 'colour theme ->' }).Count
@@ -560,8 +645,10 @@ function Suite-Ui {
     Click 315 246   # [close] is on line 11 of the panel (4 more lines than before: 2 rows and 2 key-help lines, about 18.2 px each): 82 + 9 x 18.2
     Check 'ui' 'clicking [close] closes the panel and returns focus' ((@(Cut $log $n | Where-Object { $_ -match 'settings panel closed' }).Count -ge 1) -and -not [GT]::IsFg($h))
     [GT]::Hotkey(0x53); Start-Sleep -Milliseconds 1200
-    [GT]::Key(0x1B); Start-Sleep -Milliseconds 1000
-    Check 'ui' 'Esc closes the panel and returns focus' (-not [GT]::IsFg($h))
+    if ([GT]::IsFg($h)) {
+      [GT]::Key(0x1B); Start-Sleep -Milliseconds 1000
+      Check 'ui' 'Esc closes the panel and returns focus' (-not [GT]::IsFg($h))
+    } else { Check 'ui' 'Esc closes the panel and returns focus' $false 'the panel did not take the keyboard, so Esc was not sent' }
     [GT]::Hotkey(0x51); $null = $p.WaitForExit(8000)
     Check 'ui' 'quit hotkey exits the app' $p.HasExited
   } finally {
@@ -570,15 +657,100 @@ function Suite-Ui {
   }
 }
 
-function Backup-Config {
-  $script:cfgExtras = @(Get-ChildItem $cfgDir -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'config.json.*' } | ForEach-Object { $_.Name })
-  $script:hadCfg = Test-Path -LiteralPath $cfgPath
-  if ($script:hadCfg) {
-    $script:cfgBak = Join-Path $scratch 'config.backup.json'
-    Copy-Item -LiteralPath $cfgPath -Destination $script:cfgBak -Force -ErrorAction Stop
-    $script:cfgHash = (Get-FileHash -LiteralPath $cfgPath).Hash
-    Write-Host "config.json backed up to $($script:cfgBak) (put back when the suite ends)"
+# The text of the config file, or '' when it is not there (a check that reads it then fails on its own, instead of the read raising an error that drops the check).
+function Read-CfgText {
+  if (Test-Path -LiteralPath $cfgPath) { try { return [string](Get-Content -LiteralPath $cfgPath -Raw -ErrorAction Stop) } catch { } }
+  return ''
+}
+# Writes a file in one step (temp file, then rename), so a power loss never leaves a half-written backup.
+function Write-FileAtomic([string]$path, [string]$text) {
+  New-Item -ItemType Directory -Force (Split-Path $path) | Out-Null
+  $tmp = "$path.tmp"
+  [IO.File]::WriteAllText($tmp, $text)
+  Move-Item -LiteralPath $tmp -Destination $path -Force
+}
+function Copy-FileAtomic([string]$from, [string]$to) {
+  New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
+  $tmp = "$to.tmp"
+  Copy-Item -LiteralPath $from -Destination $tmp -Force -ErrorAction Stop
+  Move-Item -LiteralPath $tmp -Destination $to -Force -ErrorAction Stop
+}
+# Puts back what an earlier run left in the archive folder: your hudshell.log, config.json and session.json (and the config.json.* files set aside).
+# Called at the start of a run (before anything else), and by Backup-Config before it would overwrite a backup that is still there.
+function Restore-LeftoverConfig {
+  if (Test-Path -LiteralPath $script:ProdLogBackup) {
+    try {
+      Remove-Item -LiteralPath $prodLog -Force -ErrorAction SilentlyContinue
+      New-Item -ItemType Directory -Force (Split-Path $prodLog) | Out-Null
+      Move-Item -LiteralPath $script:ProdLogBackup -Destination $prodLog -Force -ErrorAction Stop
+      Warn 'runner' 'an earlier run was stopped before it put your hudshell.log back: it was restored from the backup now'
+    } catch { Warn 'runner' "your hudshell.log backup of an earlier run could not be put back: $_ ($($script:ProdLogBackup))" }
   }
+  $marker = if (Test-Path -LiteralPath $script:CfgBackupMarker) { [string](Get-Content -LiteralPath $script:CfgBackupMarker -Raw -ErrorAction SilentlyContinue) } else { '' }
+  $hasCfg = Test-Path -LiteralPath $script:CfgBackupFile
+  $hasSess = Test-Path -LiteralPath $script:SessionBackupFile
+  if ($marker -or $hasCfg -or $hasSess) {
+    try {
+      Stop-HUDshell
+      New-Item -ItemType Directory -Force $cfgDir | Out-Null
+      foreach ($one in @(@($script:CfgBackupFile, $cfgPath, 'config'), @($script:SessionBackupFile, $sessionPath, 'session'))) {
+        $bak = $one[0]; $live = $one[1]; $name = $one[2]
+        if (Test-Path -LiteralPath $bak) { Copy-Item -LiteralPath $bak -Destination $live -Force -ErrorAction Stop }
+        elseif ($marker -match "${name}:absent" -and (Test-Path -LiteralPath $live)) {
+          # there was none before the interrupted run: the one that is there now was made by the tests (or by you since); keep a copy instead of deleting it
+          Move-Item -LiteralPath $live -Destination (Join-Path $archive "$name-from-an-interrupted-run.json") -Force -ErrorAction Stop
+        }
+      }
+      if (Test-Path -LiteralPath $script:CfgExtrasDir) {
+        foreach ($f in Get-ChildItem -LiteralPath $script:CfgExtrasDir -Force) { $dest = Join-Path $cfgDir $f.Name; if (-not (Test-Path -LiteralPath $dest)) { Move-Item -LiteralPath $f.FullName -Destination $dest -Force -ErrorAction Stop } }
+        Remove-Item -LiteralPath $script:CfgExtrasDir -Recurse -Force -ErrorAction SilentlyContinue
+      }
+      Remove-Item -LiteralPath $script:CfgBackupFile, $script:SessionBackupFile, $script:CfgBackupMarker -Force -ErrorAction SilentlyContinue
+      Warn 'runner' 'an earlier run was stopped while it used your real settings: your config.json and session.json were put back from the backup now'
+    } catch { Warn 'runner' "your settings backup of an earlier run could not be put back: $_ (backup folder: $archive)" }
+  }
+}
+# Backs up your real settings and log, then the caller starts from an empty state. Returns $false (and records a FAIL) when it must not go on.
+function Backup-Config([string]$suiteName = 'config') {
+  # never overwrite a backup that is still there: put it back first, and stop if that did not work
+  if ((Test-Path -LiteralPath $script:CfgBackupMarker) -or (Test-Path -LiteralPath $script:CfgBackupFile) -or (Test-Path -LiteralPath $script:SessionBackupFile) -or (Test-Path -LiteralPath $script:ProdLogBackup)) {
+    Restore-LeftoverConfig
+    if ((Test-Path -LiteralPath $script:CfgBackupMarker) -or (Test-Path -LiteralPath $script:CfgBackupFile) -or (Test-Path -LiteralPath $script:SessionBackupFile) -or (Test-Path -LiteralPath $script:ProdLogBackup)) {
+      Check $suiteName 'an earlier settings backup was put back before this suite started' $false "it could not be put back: look in $archive"
+      return $false
+    }
+  }
+  $script:cfgExtras = @(Get-ChildItem $cfgDir -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'config.json.*' } | ForEach-Object { $_.Name })
+  $script:cfgExtrasOrig = $script:cfgExtras
+  $script:cfgDirExisted = Test-Path -LiteralPath $cfgDir
+  $script:hadCfg = Test-Path -LiteralPath $cfgPath
+  $script:hadSession = Test-Path -LiteralPath $sessionPath
+  $script:logBacked = $false
+  try {
+    # the real log: set aside (not deleted), and put back by Restore-ProdLog
+    if (Test-Path -LiteralPath $prodLog) { New-Item -ItemType Directory -Force $archive | Out-Null; Move-Item -LiteralPath $prodLog -Destination $script:ProdLogBackup -Force -ErrorAction Stop; $script:logBacked = $true }
+    if ($script:hadCfg) { Copy-FileAtomic $cfgPath $script:CfgBackupFile; $script:cfgHash = (Get-FileHash -LiteralPath $cfgPath).Hash; if ((Get-FileHash -LiteralPath $script:CfgBackupFile).Hash -ne $script:cfgHash) { throw 'the copy of config.json is not identical' } }
+    if ($script:hadSession) { Copy-FileAtomic $sessionPath $script:SessionBackupFile }
+    # written last: only a complete backup has a marker
+    Write-FileAtomic $script:CfgBackupMarker ("config:" + $(if ($script:hadCfg) { 'present' } else { 'absent' }) + "`nsession:" + $(if ($script:hadSession) { 'present' } else { 'absent' }) + "`n")
+  } catch {
+    Check $suiteName 'your settings could be backed up before the test' $false "$_"
+    Restore-ProdLog
+    Remove-Item -LiteralPath $script:CfgBackupFile, $script:SessionBackupFile, $script:CfgBackupMarker -Force -ErrorAction SilentlyContinue
+    return $false
+  }
+  $script:cfgBak = $script:CfgBackupFile
+  Write-Host "your settings were backed up to $archive (put back when the suite ends)"
+  return $true
+}
+# Your real hudshell.log goes back (the test's own log is removed).
+function Restore-ProdLog {
+  if (-not (Test-Path -LiteralPath $script:ProdLogBackup)) { return }
+  try {
+    Remove-Item -LiteralPath $prodLog -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force (Split-Path $prodLog) | Out-Null
+    Move-Item -LiteralPath $script:ProdLogBackup -Destination $prodLog -Force -ErrorAction Stop
+  } catch { Write-Host ">>> could NOT put your hudshell.log back: $_ . The backup is $($script:ProdLogBackup)"; Check 'config' 'hudshell.log restored from the backup' $false "$_ (backup: $($script:ProdLogBackup))" }
 }
 function Restore-Config {
   Stop-HUDshell
@@ -587,28 +759,45 @@ function Restore-Config {
     if ($f.Name -like 'config.json.*' -and $script:cfgExtras -notcontains $f.Name) { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue }
   }
   if ($script:hadCfg) {
-    # -ErrorAction Stop: a restore that fails must not look like success (the run then keeps the backup folder and says where it is).
+    # -ErrorAction Stop: a restore that fails must not look like success (the backup stays in the archive folder and the next run puts it back).
     try { Copy-Item -LiteralPath $script:cfgBak -Destination $cfgPath -Force -ErrorAction Stop }
     catch { Write-Host ">>> could NOT restore your config.json: $_ . The backup is $($script:cfgBak)"; Check 'config' 'config.json restored from the backup' $false "$_ (backup: $($script:cfgBak))" }
   } else {
     # there was no config.json before: remove the one the tests made, not the older config.json.* files (those are in cfgExtras)
     Remove-Item -LiteralPath $cfgPath -Force -ErrorAction SilentlyContinue
   }
+  if ($script:hadSession) { try { Copy-Item -LiteralPath $script:SessionBackupFile -Destination $sessionPath -Force -ErrorAction Stop } catch { Check 'config' 'session.json restored from the backup' $false "$_" } }
+  else { Remove-Item -LiteralPath $sessionPath -Force -ErrorAction SilentlyContinue }
 }
-function Start-Rel([string]$exe = $rel) { $p = Start-Process $exe -PassThru; Start-Sleep 7; return $p }
+# True when config.json is exactly as it was before the suite (or is absent again when it was absent).
+function Test-ConfigRestored {
+  if ($script:hadCfg) { return ((Test-Path -LiteralPath $cfgPath) -and ((Get-FileHash -LiteralPath $cfgPath).Hash -eq $script:cfgHash)) }
+  return (-not (Test-Path -LiteralPath $cfgPath))
+}
+# After the suite verified that everything is back: the backup files are not needed any more.
+function Clear-ConfigBackup([bool]$restored) {
+  if (-not $restored) { Write-Host ">>> your settings are NOT back as they were: the backup stays in $archive and is put back at the next start"; return }
+  Remove-Item -LiteralPath $script:CfgBackupFile, $script:SessionBackupFile, $script:CfgBackupMarker -Force -ErrorAction SilentlyContinue
+  # the folder was created by the tests when it did not exist before: remove it again when it is empty
+  if (-not $script:cfgDirExisted -and (Test-Path -LiteralPath $cfgDir) -and @(Get-ChildItem -LiteralPath $cfgDir -Force).Count -eq 0) { Remove-Item -LiteralPath $cfgDir -Force -ErrorAction SilentlyContinue }
+}
+function Start-Rel([string]$exe = $rel) { $p = Start-App $exe; $null = Wait-AppWindow $p 60 5; return $p }
 function Quit-Rel($p) { [GT]::Hotkey(0x51); $null = $p.WaitForExit(8000); if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force } }
 
 function Suite-Release {
   Write-Host "=== release: normal build behaviour ==="
   Stop-HUDshell
-  Backup-Config
+  if (-not (Backup-Config 'release')) { return }
   try {
+    # Your real config.json, session.json and hudshell.log are backed up (Backup-Config) and removed here, so the build starts from a known state: the checks
+    # below about "first run" and "defaults" are then about what the app wrote itself, not about your settings.
+    Remove-Item -LiteralPath $cfgPath, $sessionPath, $prodLog -Force -ErrorAction SilentlyContinue
+    Check 'release' 'started from an empty settings folder (your settings are set aside and put back afterwards)' (-not (Test-Path -LiteralPath $cfgPath))
     # Runs from an unrelated folder, ignores every test switch, logs to the app-data folder.
     $copy = Join-Path $scratch 'relcopy'; New-Item -ItemType Directory -Force $copy | Out-Null
     Copy-Item $rel (Join-Path $copy 'hudshell.exe') -Force
-    Remove-Item -LiteralPath $prodLog -ErrorAction SilentlyContinue
     $p = Start-App (Join-Path $copy 'hudshell.exe') @('--autotest', '--keys', '--soak', '5', '--real', '--log-input', '--pty-flags', '0x10', '--idle')
-    Start-Sleep 8
+    $null = Wait-AppWindow $p 60 6
     Check 'release' 'runs from an unrelated folder with the UI embedded' (-not $p.HasExited)
     $l = Read-Lines $prodLog
     Check 'release' 'pty started a shell' (@($l | Where-Object { $_ -match 'pty: started .*pwsh' }).Count -ge 1)
@@ -620,44 +809,54 @@ function Suite-Release {
     Check 'release' 'DevTools/shortcuts/context menu disabled' (@($l | Where-Object { $_ -match 'DevTools, browser shortcuts, context menu, zoom and swipe disabled' }).Count -ge 1)
     # Second launch exits quickly (single instance) and brings a hidden first window forward.
     [GT]::Hotkey(0x56); Start-Sleep -Milliseconds 600
-    $p2 = Start-Process (Join-Path $copy 'hudshell.exe') -PassThru
+    $p2 = Start-App (Join-Path $copy 'hudshell.exe')
     $null = $p2.WaitForExit(6000)
     Check 'release' 'a second launch exits (single instance)' $p2.HasExited
     if (-not $p2.HasExited) { Stop-Process -Id $p2.Id -Force }
     Start-Sleep -Milliseconds 800
     Check 'release' 'the second launch brought the hidden first window forward' (@(Read-Lines $prodLog | Where-Object { $_ -match 'second launch: brought the running window forward \(was hidden: true\)' }).Count -ge 1)
     $h = [GT]::Find([uint32]$p.Id)
-    Check 'release' 'window is click-through and passive by default' (-not [GT]::IsFg($h))
+    Check 'release' 'window is click-through and passive by default' (($h -ne [IntPtr]::Zero) -and -not [GT]::IsFg($h))
     Quit-Rel $p
     Check 'release' 'quit hotkey exits' $p.HasExited
-    Check 'release' 'log stays under 1.5 MB' ((Get-Item $prodLog).Length -lt 1500000) ((Get-Item $prodLog).Length)
-    $cfgOk = Test-Path $cfgPath
+    $logLen = if (Test-Path -LiteralPath $prodLog) { (Get-Item -LiteralPath $prodLog).Length } else { -1 }
+    Check 'release' 'log stays under 1.5 MB' (($logLen -ge 0) -and ($logLen -lt 1500000)) $logLen
+    # The folder was empty before this run, so a settings file now is one the first run wrote.
+    $cfgOk = Test-Path -LiteralPath $cfgPath
     Check 'release' 'first run wrote a settings file' $cfgOk
-    if ($cfgOk) {
-      $j = Get-Content $cfgPath -Raw | ConvertFrom-Json
-      Check 'release' 'defaults: click_through on, opacity 100, theme midnight' ($j.click_through -eq $true -and $j.opacity -eq 100 -and $j.theme -eq 'midnight')
-      Check 'release' 'config holds no secrets/personal text beyond geometry' (-not ((Get-Content $cfgPath -Raw) -match [regex]::Escape($env:USERNAME)))
-    }
+    $j = $null
+    if ($cfgOk) { try { $j = (Read-CfgText) | ConvertFrom-Json -ErrorAction Stop } catch { } }
+    Check 'release' 'defaults: click_through on, opacity 100, theme midnight' ($null -ne $j -and $j.click_through -eq $true -and $j.opacity -eq 100 -and $j.theme -eq 'midnight') $(if ($null -eq $j) { 'no readable settings file' } else { "click_through=$($j.click_through) opacity=$($j.opacity) theme=$($j.theme)" })
+    if ($cfgOk) { Check 'release' 'config holds no secrets/personal text beyond geometry' (-not ((Read-CfgText) -match [regex]::Escape($env:USERNAME))) }
     # Opacity persists across a restart.
     $p = Start-Rel
     $h = [GT]::Find([uint32]$p.Id)
     for ($i = 0; $i -lt 4; $i++) { [GT]::Hotkey(0xDB); Start-Sleep -Milliseconds 400 }
     Check 'release' 'normal build: four presses give 60%' ([GT]::Alpha($h) -eq 153) ([GT]::Alpha($h))
     Quit-Rel $p
-    Check 'release' 'opacity saved to config.json' ((Get-Content $cfgPath -Raw | ConvertFrom-Json).opacity -eq 60)
+    $j2 = $null; try { $j2 = (Read-CfgText) | ConvertFrom-Json -ErrorAction Stop } catch { }
+    Check 'release' 'opacity saved to config.json' ($null -ne $j2 -and $j2.opacity -eq 60)
     $p = Start-Rel; $h = [GT]::Find([uint32]$p.Id)
     Check 'release' 'restart comes up at the saved 60%' ([GT]::Alpha($h) -eq 153) ([GT]::Alpha($h))
     # Click-through persists? Toggle and restart.
     Quit-Rel $p
-  } finally { Restore-Config }
-  if ($script:hadCfg) { Check 'release' 'your config.json was restored byte-for-byte' ((Get-FileHash $cfgPath).Hash -eq $script:cfgHash) } else { Check 'release' 'test config.json removed (none existed before)' (-not (Test-Path $cfgPath)) }
+  } finally { Restore-Config; Restore-ProdLog }
+  $same = Test-ConfigRestored
+  if ($script:hadCfg) { Check 'release' 'your config.json was restored byte-for-byte' $same } else { Check 'release' 'test config.json removed (none existed before)' $same }
+  Clear-ConfigBackup $same
 }
 
 function Suite-Config {
   Write-Host "=== config: bad files, bad values, hotkey conflicts (normal build) ==="
   Stop-HUDshell
-  Backup-Config
+  if (-not (Backup-Config 'config')) { return }
   try {
+    # config.json.* files that were already there (an old .bad-1) are set aside for the suite, so the checks about .bad files are about this run only (put back at the end).
+    if ($script:cfgExtras.Count -gt 0) {
+      New-Item -ItemType Directory -Force $script:CfgExtrasDir | Out-Null
+      foreach ($e in $script:cfgExtras) { Move-Item -LiteralPath (Join-Path $cfgDir $e) -Destination (Join-Path $script:CfgExtrasDir $e) -Force -ErrorAction Stop }
+      $script:cfgExtras = @()
+    }
     function Fresh { Restore-Config; New-Item -ItemType Directory -Force $cfgDir | Out-Null; Remove-Item -LiteralPath $prodLog -ErrorAction SilentlyContinue }
     # 1. Invalid JSON is kept as .bad-1 and defaults are used.
     Fresh
@@ -685,13 +884,15 @@ function Suite-Config {
     Quit-Rel $p
     # 4. Hotkey conflict: another program already owns one of ours.
     Fresh
-    [IO.File]::WriteAllText($cfgPath, '{"hotkeys": {"show_hide": "Ctrl+Alt+F8"}}')
+    # Ctrl+Alt+J: a letter combination that no default hotkey of the app uses (no function key)
+    [IO.File]::WriteAllText($cfgPath, '{"hotkeys": {"show_hide": "Ctrl+Alt+J"}}')
     Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class HK { [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr h, int id, uint mod, uint vk); [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr h, int id); }' -ErrorAction SilentlyContinue
-    $blocked = [HK]::RegisterHotKey([IntPtr]::Zero, 77, 0x3, 0x77)
-    $p = Start-Rel
-    Check 'config' 'hotkey conflict: app still starts' (-not $p.HasExited)
-    Check 'config' 'hotkey conflict is reported to the user' (@(Read-Lines $prodLog | Where-Object { $_ -match 'notice: Hotkey .* is already used by another program' }).Count -ge 1) "blocked=$blocked"
-    if ($blocked) { [void][HK]::UnregisterHotKey([IntPtr]::Zero, 77) }
+    $blocked = [HK]::RegisterHotKey([IntPtr]::Zero, 77, 0x3, 0x4A)
+    try {
+      $p = Start-Rel
+      Check 'config' 'hotkey conflict: app still starts' (-not $p.HasExited)
+      Check 'config' 'hotkey conflict is reported to the user' (@(Read-Lines $prodLog | Where-Object { $_ -match 'notice: Hotkey .* is already used by another program' }).Count -ge 1) "blocked=$blocked"
+    } finally { if ($blocked) { [void][HK]::UnregisterHotKey([IntPtr]::Zero, 77) } }
     Quit-Rel $p
     # 5. Unknown keys ignored, missing keys default.
     Fresh
@@ -715,7 +916,7 @@ function Suite-Config {
     Check 'config' 'leaving ghost restores the configured 80%' ([GT]::Alpha($h) -eq 204) ([GT]::Alpha($h))
     [GT]::Hotkey(0x58); Start-Sleep -Milliseconds 600
     [GT]::Hotkey(0x51); $null = $p.WaitForExit(8000)
-    Check 'config' 'quitting while ghosted does not save the dimmed opacity' ((Get-Content -LiteralPath $cfgPath -Raw) -match '"opacity":\s*80\b')
+    Check 'config' 'quitting while ghosted does not save the dimmed opacity' ((Read-CfgText) -match '"opacity":\s*80\b')
     if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
     # 8. Unknown values for the new options fall back to the safe defaults.
     Fresh
@@ -723,7 +924,7 @@ function Suite-Config {
     $p = Start-Rel
     Check 'config' 'bad right_click / osc52 values: app starts and no .bad file is made' ((-not $p.HasExited) -and -not (Test-Path (Join-Path $cfgDir 'config.json.bad-1')))
     Quit-Rel $p
-    $saved = Get-Content -LiteralPath $cfgPath -Raw
+    $saved = Read-CfgText
     Check 'config' 'bad values fell back to right_click=off, osc52=off; valid copy_on_select kept' (($saved -match '"right_click":\s*"off"') -and ($saved -match '"osc52":\s*"off"') -and ($saved -match '"copy_on_select":\s*true'))
     # 9. Layout settings: bad values fall back; the layout is saved only when remember_layout is on.
     Fresh
@@ -731,30 +932,41 @@ function Suite-Config {
     $p = Start-Rel
     Check 'config' 'bad layout values: app starts and no .bad file is made' ((-not $p.HasExited) -and -not (Test-Path (Join-Path $cfgDir 'config.json.bad-1')))
     Quit-Rel $p
-    $saved = Get-Content -LiteralPath $cfgPath -Raw
+    $saved = Read-CfgText
     Check 'config' 'bad layout values fell back to single / new / shared / known and the split was clamped to 20..80' (($saved -match '"layout":\s*"single"') -and ($saved -match '"layout_fill":\s*"new"') -and ($saved -match '"pane_shells":\s*"shared"') -and ($saved -match '"tab_program":\s*"known"') -and ($saved -match '"split":\s*\[\s*20,\s*80\s*\]'))
     Fresh
     [IO.File]::WriteAllText($cfgPath, '{"layout": "single"}')
     $p = Start-Rel
     [GT]::Hotkey(0xDE); Start-Sleep -Milliseconds 3000
     Quit-Rel $p
-    Check 'config' 'remember_layout off (default): a layout change is not saved' ((Get-Content -LiteralPath $cfgPath -Raw) -match '"layout":\s*"single"')
+    Check 'config' 'remember_layout off (default): a layout change is not saved' ((Read-CfgText) -match '"layout":\s*"single"')
     Fresh
     [IO.File]::WriteAllText($cfgPath, '{"layout": "single", "remember_layout": true}')
     $p = Start-Rel
     [GT]::Hotkey(0xDE); Start-Sleep -Milliseconds 3000
     Quit-Rel $p
-    Check 'config' 'remember_layout on: the chosen layout is saved' ((Get-Content -LiteralPath $cfgPath -Raw) -match '"layout":\s*"side-by-side"')
+    Check 'config' 'remember_layout on: the chosen layout is saved' ((Read-CfgText) -match '"layout":\s*"side-by-side"')
     # 10. Text scaling settings: out-of-range values are clamped, an unknown hotkey scope falls back to focused.
     Fresh
     [IO.File]::WriteAllText($cfgPath, '{"text_scale": 5, "ui_scale": 999, "line_height": 10, "letter_spacing": 99, "text_scale_hotkeys": "x"}')
     $p = Start-Rel
     Check 'config' 'bad text values: app starts and no .bad file is made' ((-not $p.HasExited) -and -not (Test-Path (Join-Path $cfgDir 'config.json.bad-1')))
     Quit-Rel $p
-    $saved = Get-Content -LiteralPath $cfgPath -Raw
+    $saved = Read-CfgText
     Check 'config' 'bad text values were clamped (text 50, UI 300, line height 100, spacing 10) and the hotkey scope fell back to focused' (($saved -match '"text_scale":\s*50\b') -and ($saved -match '"ui_scale":\s*300\b') -and ($saved -match '"line_height":\s*100\b') -and ($saved -match '"letter_spacing":\s*10\b') -and ($saved -match '"text_scale_hotkeys":\s*"focused"'))
-  } finally { Restore-Config }
-  if ($script:hadCfg) { Check 'config' 'your config.json was restored byte-for-byte' ((Get-FileHash $cfgPath).Hash -eq $script:cfgHash) } else { Check 'config' 'test config files removed (none existed before)' (@(Get-ChildItem $cfgDir -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'config.json*' }).Count -eq 0) }
+  } finally {
+    Restore-Config
+    # the config.json.* files that were set aside come back last (after the test's own .bad files were removed)
+    if (Test-Path -LiteralPath $script:CfgExtrasDir) {
+      foreach ($f in Get-ChildItem -LiteralPath $script:CfgExtrasDir -Force) { Move-Item -LiteralPath $f.FullName -Destination (Join-Path $cfgDir $f.Name) -Force -ErrorAction SilentlyContinue }
+      Remove-Item -LiteralPath $script:CfgExtrasDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Restore-ProdLog
+  }
+  $same = Test-ConfigRestored
+  if ($script:hadCfg) { Check 'config' 'your config.json was restored byte-for-byte' $same }
+  else { $same = $same -and (@(Get-ChildItem $cfgDir -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'config.json*' -and $script:cfgExtrasOrig -notcontains $_.Name }).Count -eq 0); Check 'config' 'test config files removed (none existed before)' $same }
+  Clear-ConfigBackup $same
 }
 
 # View position [top, bottom] from the dump header that follows "DUMP label=<label>".
@@ -839,16 +1051,21 @@ function Suite-Policy {
     $run = Run-Scenario @('--term', '--policytest', '--delay', '2') 60000
     $applied = @($run | Where-Object { $_ -match 'terminal applied settings' }) -join ' '
     Check 'policy' 'defaults reported by the page: copyOnSelect off, rightClick off, osc52 off, link handler installed' ($applied -match '"copyOnSelect":false' -and $applied -match '"rightClick":"off"' -and $applied -match '"osc52":"off"' -and $applied -match '"linkHandler":true') ''
+    # the scenario really ran when the page reported its settings: a run that never got that far must not pass the "nothing happened" checks below
+    $ran = ($applied.Length -gt 0)
     Check 'policy' 'OSC 52 from a program is refused by default (clipboard untouched)' (((ClipNow).Trim() -eq $sentinel) -and @($run | Where-Object { $_ -match 'osc52-refused' }).Count -ge 1) ''
     Check 'policy' 'no OSC 52 write was logged' (@($run | Where-Object { $_ -match 'OSC 52 clipboard write' }).Count -eq 0)
     Check 'policy' 'OSC 8 link text is drawn (but never opened)' ((Dump-Has $run 'policy-screen' 'a link') -and @($run | Where-Object { $_ -match 'new window blocked|navigation blocked' }).Count -eq 0)
-    Check 'policy' 'right-click with right_click=off does not paste' ((Dump-Count $run 'after-right-click-no-selection' 'RCLICK-PASTE-OK') -eq 0)
-    Check 'policy' 'copy on select is off by default (a drag leaves the clipboard alone)' ((ClipNow).Trim() -eq $sentinel)
+    Check 'policy' 'right-click with right_click=off does not paste' ($ran -and (@(Get-Dump $run 'after-right-click-no-selection').Count -gt 0) -and (Dump-Count $run 'after-right-click-no-selection' 'RCLICK-PASTE-OK') -eq 0) $(if ($ran) { '' } else { 'the scenario did not run' })
+    Check 'policy' 'copy on select is off by default (a drag leaves the clipboard alone)' ($ran -and (ClipNow).Trim() -eq $sentinel) $(if ($ran) { '' } else { 'the scenario did not run' })
     # b) OSC 52 write allowed; reads never answered
     Set-ClipRetry $sentinel
     $run = Run-Scenario @('--term', '--policytest', '--osc52', 'write', '--log-input', '--delay', '2') 60000
     Check 'policy' 'osc52=write: a program can set the clipboard (hello)' (((ClipNow).Trim() -eq 'hello') -and @($run | Where-Object { $_ -match 'OSC 52 clipboard write from a program' }).Count -eq 1) ("clipboard '" + (ClipNow).Trim() + "'")
-    Check 'policy' 'osc52=write: the read query (OSC 52;c;?) is not answered' (@($run | Where-Object { $_ -match 'PTY-IN' -and $_ -match ']52;' }).Count -eq 0)
+    # PTY-IN lines list the bytes the host wrote to the shell as hex ("PTY-IN 3 byte(s): 1b 5d 35"), so the answer to a read query (ESC ] 5 2 ;) is looked for as
+    # the hex bytes 1b 5d 35 32 3b in all of them joined. Some input must have been logged at all, or the check proves nothing.
+    $inHex = (@($run | ForEach-Object { if ($_ -match 'PTY-IN \d+ byte\(s\): (.*)$') { $Matches[1].Trim() } }) -join ' ')
+    Check 'policy' 'osc52=write: the read query (OSC 52;c;?) is not answered' (($inHex.Length -gt 0) -and ($inHex -notmatch '1b 5d 35 32 3b')) $(if ($inHex.Length -eq 0) { 'no PTY-IN line was logged' } else { "$($inHex.Length) hex chars of input logged" })
     # c) copy on select
     Set-ClipRetry $sentinel
     $run = Run-Scenario @('--term', '--policytest', '--copy-on-select', '--delay', '2') 60000
@@ -1779,54 +1996,61 @@ function Suite-Kbd {
   GTSave
   $origLayout = [GT]::ForegroundLayout()
   $p = $null
+  # the layouts this test loads are unloaded again at the end (the ones that were installed before are left alone)
+  $loadedK = New-Object System.Collections.Generic.List[IntPtr]
+  $beforeK = @([GT]::InstalledLayouts())
+  $loadK = { param($klid) $x = [GT]::LoadLayout($klid); if ($x -ne [IntPtr]::Zero -and ($beforeK -notcontains ($x.ToInt64() -band 0xFFFFFFFFL)) -and -not $loadedK.Contains($x)) { $loadedK.Add($x) }; $x }
   try {
     # 0. The warning about AltGr characters at start: first with German active (it must name the hotkeys that clash), then on the
     # normal layout (it must stay silent).
-    $hklDe0 = [GT]::LoadLayout('00000407')
+    $hklDe0 = & $loadK '00000407'
     [GT]::RestoreSystemLayout($hklDe0.ToInt64() -band 0xFFFFFFFFL); Start-Sleep -Milliseconds 1800
     $n0 = LineCount $log
-    $null = Start-App $dbg (@('--term', '--inputtest', '--delay', '2'))
-    Start-Sleep 9
+    $p0 = Start-App $dbg (@('--term', '--inputtest', '--delay', '2'))
+    $null = Wait-AppWindow $p0 60 5
     $seg0 = @(Cut $log $n0)
     Check 'kbd' 'started with German active, HUDshell warns that some hotkeys also type AltGr characters (Ctrl+Alt+Q gives @)' (@($seg0 | Where-Object { $_ -match 'notice: .*AltGr key' -and $_ -match 'Ctrl\+Alt\+Q \(@\)' }).Count -ge 1) ((@($seg0 | Where-Object { $_ -match 'AltGr clash' }) | Select-Object -First 1) -join '')
     Stop-HUDshell
     [GT]::RestoreSystemLayout($origLayout); Start-Sleep -Milliseconds 1800
     $n0 = LineCount $log
-    $null = Start-App $dbg (@('--term', '--inputtest', '--delay', '2'))
-    Start-Sleep 9
+    $p0 = Start-App $dbg (@('--term', '--inputtest', '--delay', '2'))
+    $null = Wait-AppWindow $p0 60 5
     Check 'kbd' 'started on the normal layout, HUDshell says nothing about AltGr' (@(Cut $log $n0 | Where-Object { $_ -match 'AltGr' }).Count -eq 0)
     Stop-HUDshell
     $n = LineCount $log
     $p = Start-App $dbg (@('--term', '--inputtest', '--interactive', '--delay', '2'))
-    $h = [IntPtr]::Zero
-    for ($i = 0; $i -lt 40 -and $h -eq [IntPtr]::Zero; $i++) { Start-Sleep 1; if ($p.HasExited) { break }; $h = [GT]::Find([uint32]$p.Id) }
-    Start-Sleep 8
+    $h = Wait-AppWindow $p 60 8
     Check 'kbd' 'window found' ($h -ne [IntPtr]::Zero)
     if ($h -eq [IntPtr]::Zero) { return }
     function Screen { Last-Screen @(Cut $log $n) }
     function Grab { if (-not [GT]::IsFg($h)) { [GT]::Hotkey(0x47); Start-Sleep -Milliseconds 1500 } }
+    # Real letters and Enter are typed below: only while HUDshell holds the keyboard (otherwise they would go to another program).
+    function Holds { if ([GT]::IsFg($h)) { return $true }; Check 'kbd' 'HUDshell holds the keyboard before text is typed' $false 'typing was stopped so that no other program gets the keys'; return $false }
     Grab
     Check 'kbd' 'the terminal holds the keyboard (Ctrl+Alt+G)' ([GT]::IsFg($h))
+    if (-not [GT]::IsFg($h)) { return }
     $startLayout = [GT]::FocusLayout()
     $cases = @(
       @{ Name = 'German'; Klid = '00000407'; Lang = 0x0407; Plain = ([string]::Concat([char]0xE4, [char]0xF6, [char]0xFC, [char]0xDF, 'zy')); Dead = @(0xDC, 'a', ([string][char]0xE2)) },
       @{ Name = 'French'; Klid = '0000040C'; Lang = 0x040C; Plain = ([string]::Concat([char]0xE9, [char]0xE8, [char]0xE0, [char]0xF9, [char]0xE7, 'aq')); Dead = @(0xDD, 'e', ([string][char]0xEA)) }
     )
     foreach ($c in $cases) {
-      $hkl = [GT]::LoadLayout($c.Klid)
+      $hkl = & $loadK $c.Klid
       [GT]::RequestLayout($hkl); Start-Sleep -Milliseconds 1500
       $now = [GT]::FocusLayout()
       $switched = (($now -band 0xFFFF) -eq $c.Lang)
       Check 'kbd' ($c.Name + ': the layout was switched in HUDshell only (the window now uses it)') $switched ("layout " + ('{0:X8}' -f $now))
       if (-not $switched) { Warn 'kbd' ($c.Name + ': could not switch the layout without changing your settings; typing not tested'); continue }
       # plain characters of this layout, typed with real key presses (no AltGr)
-      $mark = 'K' + $c.Name.Substring(0, 2).ToUpper()
+      $mark = 'K' + $c.Name.Substring(0, 2).ToUpperInvariant()
+      if (-not (Holds)) { return }
       foreach ($ch in ('echo ' + $mark + '-').ToCharArray()) { [void][GT]::TypeChar($ch, $hkl); Start-Sleep -Milliseconds 40 }
       foreach ($ch in $c.Plain.ToCharArray()) { [void][GT]::TypeChar($ch, $hkl); Start-Sleep -Milliseconds 40 }
       [GT]::Key(0x0D); Start-Sleep -Milliseconds 2500
       $screen = Screen
       Check 'kbd' ($c.Name + ': real key presses give this layout''s characters in the terminal (' + $c.Plain + ')') ($screen.Contains($mark + '-' + $c.Plain)) ('wanted ' + $mark + '-' + $c.Plain)
       # a dead key then a letter makes an accented letter
+      if (-not (Holds)) { return }
       foreach ($ch in ('echo ' + $mark + 'D-').ToCharArray()) { [void][GT]::TypeChar($ch, $hkl); Start-Sleep -Milliseconds 40 }
       [GT]::Key([byte]$c.Dead[0]); Start-Sleep -Milliseconds 150
       [void][GT]::TypeChar([char]$c.Dead[1], $hkl); Start-Sleep -Milliseconds 300
@@ -1843,9 +2067,10 @@ function Suite-Kbd {
     [GT]::RequestLayout([IntPtr][int64]$startLayout); Start-Sleep -Milliseconds 1200
     Check 'kbd' 'HUDshell''s window is back on the layout it started with' (([GT]::FocusLayout() -band 0xFFFF) -eq ($startLayout -band 0xFFFF)) ('{0:X8}' -f [GT]::FocusLayout())
     # AltGr (right Alt = Ctrl+Alt) against HUDshell's Ctrl+Alt hotkeys, on the German layout
-    $hkl = [GT]::LoadLayout('00000407')
+    $hkl = & $loadK '00000407'
     [GT]::RequestLayout($hkl); Start-Sleep -Milliseconds 1500
     Grab
+    if (-not (Holds)) { return }
     $at = [GT]::NeedsAltGr('@', $hkl)
     [GT]::AltGrKey(0x51); Start-Sleep -Milliseconds 2500
     $gone = $p.HasExited
@@ -1859,6 +2084,8 @@ function Suite-Kbd {
     for ($try = 0; $try -lt 3 -and [GT]::ForegroundLayout() -ne $origLayout; $try++) { [GT]::RestoreSystemLayout($origLayout); Start-Sleep -Milliseconds 1500 }
     $nowLayout = [GT]::ForegroundLayout()
     Check 'kbd' 'your keyboard layout is back to what it was before the test' ($nowLayout -eq $origLayout) ('was {0:X8}, now {1:X8}' -f $origLayout, $nowLayout)
+    foreach ($h0 in $loadedK) { [void][GT]::UnloadLayout($h0) }
+    Check 'kbd' 'the layouts the test loaded were unloaded again (your list of layouts is as before)' (@([GT]::InstalledLayouts()).Count -eq $beforeK.Count) ("{0} -> {1}" -f $beforeK.Count, @([GT]::InstalledLayouts()).Count)
   }
 }
 
@@ -2000,7 +2227,9 @@ function Suite-KbdAny {
     if ($h -eq [IntPtr]::Zero) { return }
     function Screen { Last-Screen @(Cut $log $n) }
     function Grab { if (-not [GT]::IsFg($h)) { [GT]::Hotkey(0x47); Start-Sleep -Milliseconds 1500 } }
+    function Holds { if ([GT]::IsFg($h)) { return $true }; Check 'kbdany' 'HUDshell holds the keyboard before text is typed' $false 'typing was stopped so that no other program gets the keys'; return $false }
     Grab
+    if (-not (Holds)) { return }
     $startLayout = [GT]::FocusLayout()
     $us = [GT]::LoadLayout('00000409')
     $idx = 0
@@ -2016,11 +2245,13 @@ function Suite-KbdAny {
       $mark = "KA$idx-"
       # the command word on the US layout, the layout's keys on the layout, Enter on the US layout again
       [GT]::RequestLayout([IntPtr][int64]$startLayout); Start-Sleep -Milliseconds 1200
+      if (-not (Holds)) { return }
       foreach ($ch in ("echo $mark").ToCharArray()) { [void][GT]::TypeChar($ch, $us); Start-Sleep -Milliseconds 40 }
       [GT]::RequestLayout($hkl); Start-Sleep -Milliseconds 1500
       $now = [GT]::FocusLayout()
       $switched = (($now -band 0xFFFF) -eq $lang)
-      if (-not $switched) { Warn 'kbdany' "$tag could not be switched on in HUDshell without changing your settings: typing not tested"; [GT]::RequestLayout([IntPtr][int64]$startLayout); Start-Sleep -Milliseconds 1000; [GT]::Key(0x0D); continue }
+      if (-not $switched) { Warn 'kbdany' "$tag could not be switched on in HUDshell without changing your settings: typing not tested"; [GT]::RequestLayout([IntPtr][int64]$startLayout); Start-Sleep -Milliseconds 1000; if ([GT]::IsFg($h)) { [GT]::Key(0x0D) }; continue }
+      if (-not (Holds)) { return }
       foreach ($vk in $keys) { [GT]::Key([byte]$vk); Start-Sleep -Milliseconds 70 }
       [GT]::RequestLayout([IntPtr][int64]$startLayout); Start-Sleep -Milliseconds 1200
       [GT]::Key(0x0D); Start-Sleep -Milliseconds 2500
@@ -2035,10 +2266,11 @@ function Suite-KbdAny {
         $result = ''; $line = ''
         foreach ($attempt in 1, 2) {
           [GT]::RequestLayout([IntPtr][int64]$startLayout); Start-Sleep -Milliseconds 1200
+          if (-not (Holds)) { return }
           foreach ($ch in ("echo IME$idx$attempt-").ToCharArray()) { [void][GT]::TypeChar($ch, $us); Start-Sleep -Milliseconds 40 }
           [GT]::RequestLayout($hkl); Start-Sleep -Milliseconds 1800
           if ($lang -eq 0x0411 -or $attempt -eq 2) { [GT]::Key([byte]$toggleVk); Start-Sleep -Milliseconds 500 }
-          foreach ($ch in $phrase.ToCharArray()) { [GT]::Key([byte][char]::ToUpper($ch)); Start-Sleep -Milliseconds 120 }
+          foreach ($ch in $phrase.ToCharArray()) { [GT]::Key([byte][char]::ToUpperInvariant($ch)); Start-Sleep -Milliseconds 120 }
           Start-Sleep -Milliseconds 500
           if ($lang -ne 0x0412) { [GT]::Key(0x20); Start-Sleep -Milliseconds 700 }    # convert
           [GT]::Key(0x0D); Start-Sleep -Milliseconds 700    # commit
@@ -2084,12 +2316,15 @@ public static class DispCfg {
   [StructLayout(LayoutKind.Sequential)] struct HDR { public int type; public uint size; public LUID adapter; public uint id; }
   [StructLayout(LayoutKind.Sequential)] struct GETD { public HDR h; public int min, cur, max; }
   [StructLayout(LayoutKind.Sequential)] struct SETD { public HDR h; public int rel; }
+  // DISPLAYCONFIG_SOURCE_DEVICE_NAME: the GDI name of the screen (\.\DISPLAYn), which stays the same when Windows re-aligns the screens after a scaling change
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct SNAME { public HDR h; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string name; }
+  [DllImport("user32.dll", EntryPoint = "DisplayConfigGetDeviceInfo")] static extern int GetSourceName(ref SNAME d);
   [DllImport("user32.dll")] static extern int GetDisplayConfigBufferSizes(uint flags, out uint np, out uint nm);
   [DllImport("user32.dll")] static extern int QueryDisplayConfig(uint flags, ref uint np, [Out] PATH[] paths, ref uint nm, [Out] MODE[] modes, IntPtr topo);
   [DllImport("user32.dll", EntryPoint = "DisplayConfigGetDeviceInfo")] static extern int GetInfo(ref GETD d);
   [DllImport("user32.dll", EntryPoint = "DisplayConfigSetDeviceInfo")] static extern int SetInfo(ref SETD d);
   static readonly int[] Vals = { 100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500 };
-  struct Item { public LUID adapter; public uint id; public int px, py; public uint w, h; }
+  struct Item { public LUID adapter; public uint id; public int px, py; public uint w, h; public string name; }
   static List<Item> Sources() {
     uint np, nm; GetDisplayConfigBufferSizes(2, out np, out nm);
     var paths = new PATH[np]; var modes = new MODE[nm];
@@ -2097,7 +2332,9 @@ public static class DispCfg {
     var list = new List<Item>(); var seen = new HashSet<string>();
     for (int i = 0; i < np; i++) {
       var s = paths[i].src; string key = s.adapter.Low + ":" + s.adapter.High + ":" + s.id; if (!seen.Add(key)) continue;
-      var it = new Item { adapter = s.adapter, id = s.id };
+      var it = new Item { adapter = s.adapter, id = s.id, name = "" };
+      var sn = new SNAME(); sn.h.type = 1; sn.h.size = (uint)Marshal.SizeOf(typeof(SNAME)); sn.h.adapter = s.adapter; sn.h.id = s.id;
+      if (GetSourceName(ref sn) == 0 && sn.name != null) it.name = sn.name;
       if (s.modeIdx < nm && modes[s.modeIdx].type == 1) { it.px = modes[s.modeIdx].px; it.py = modes[s.modeIdx].py; it.w = modes[s.modeIdx].w; it.h = modes[s.modeIdx].h; }
       list.Add(it);
     }
@@ -2108,16 +2345,18 @@ public static class DispCfg {
     rec = cur = max = 0; if (GetInfo(ref d) != 0) return false;
     rec = -d.min; cur = rec + d.cur; max = rec + d.max; return true;
   }
-  // one line per screen: x,y,width,height,current percent,recommended percent,highest percent
+  // one line per screen: x,y,width,height,current percent,recommended percent,highest percent,device name
   public static string[] List() {
     var r = new List<string>();
-    foreach (var it in Sources()) { int rec, cur, max; if (!Get(it, out rec, out cur, out max)) continue; r.Add(it.px + "," + it.py + "," + it.w + "," + it.h + "," + Vals[Math.Max(0, Math.Min(cur, Vals.Length - 1))] + "," + Vals[Math.Max(0, Math.Min(rec, Vals.Length - 1))] + "," + Vals[Math.Max(0, Math.Min(max, Vals.Length - 1))]); }
+    foreach (var it in Sources()) { int rec, cur, max; if (!Get(it, out rec, out cur, out max)) continue; r.Add(it.px + "," + it.py + "," + it.w + "," + it.h + "," + Vals[Math.Max(0, Math.Min(cur, Vals.Length - 1))] + "," + Vals[Math.Max(0, Math.Min(rec, Vals.Length - 1))] + "," + Vals[Math.Max(0, Math.Min(max, Vals.Length - 1))] + "," + it.name); }
     return r.ToArray();
   }
-  // set the scaling of the screen whose top-left is (px, py); 0 = done, 1 = no such screen, 2 = that percentage is not offered, other = Windows' error
-  public static int Set(int px, int py, int percent) {
+  // set the scaling of the screen with this device name when a name is given, else of the screen whose top-left is (px, py);
+  // 0 = done, 1 = no such screen, 2 = that percentage is not offered, other = Windows' error
+  public static int Set(int px, int py, int percent, string name) {
     foreach (var it in Sources()) {
-      if (it.px != px || it.py != py) continue;
+      if (!string.IsNullOrEmpty(name)) { if (it.name != name) continue; }
+      else if (it.px != px || it.py != py) continue;
       int rec, cur, max; if (!Get(it, out rec, out cur, out max)) return 3;
       int idx = Array.IndexOf(Vals, percent); if (idx < 0 || idx > max || idx < rec - 4) return 2;
       var d = new SETD(); d.h.type = -4; d.h.size = (uint)Marshal.SizeOf(typeof(SETD)); d.h.adapter = it.adapter; d.h.id = it.id; d.rel = idx - rec;
@@ -2131,72 +2370,96 @@ public static class DispCfg {
 
 function Get-DisplayScales {
   Ensure-DispCfg
-  foreach ($l in [DispCfg]::List()) { $v = $l -split ','; [pscustomobject]@{ X = [int]$v[0]; Y = [int]$v[1]; W = [int]$v[2]; H = [int]$v[3]; Percent = [int]$v[4]; Recommended = [int]$v[5]; Max = [int]$v[6] } }
+  foreach ($l in [DispCfg]::List()) { $v = $l -split ','; [pscustomobject]@{ X = [int]$v[0]; Y = [int]$v[1]; W = [int]$v[2]; H = [int]$v[3]; Percent = [int]$v[4]; Recommended = [int]$v[5]; Max = [int]$v[6]; Name = $(if ($v.Count -gt 7) { [string]$v[7] } else { '' }) } }
+}
+# The screen's entry in Get-DisplayScales: by device name when there is one (it survives Windows moving the screens around), else by position.
+function Find-DisplayScale([int]$x, [int]$y, [string]$name = '') {
+  $all = @(Get-DisplayScales)
+  if ($name) { $hit = $all | Where-Object { $_.Name -eq $name } | Select-Object -First 1; if ($hit) { return $hit } }
+  return ($all | Where-Object { $_.X -eq $x -and $_.Y -eq $y } | Select-Object -First 1)
 }
 
-function Set-DisplayScale([int]$x, [int]$y, [int]$percent) {
+# Sets the scaling of a screen (by device name when given, else by position) and waits until Windows reports it. False on any failure.
+function Set-DisplayScale([int]$x, [int]$y, [int]$percent, [string]$name = '') {
   Ensure-DispCfg
-  $rc = [DispCfg]::Set($x, $y, $percent)
-  if ($rc -ne 0) { Write-Host "set scale $percent% at $x,$y -> code $rc"; return $false }
+  $rc = [DispCfg]::Set($x, $y, $percent, $name)
+  if ($rc -ne 0) { Write-Host "set scale $percent% at $x,$y $name -> code $rc"; return $false }
   # the new scaling is in force when the monitor list reports it
   $want = [int]($percent * 96 / 100)
-  return (Wait-Until { $m = @(Get-Monitors) | Where-Object { $_.L -eq $x -and $_.T -eq $y } | Select-Object -First 1; $m -and $m.Dpi -eq $want } 25)
+  return (Wait-Until { $m = @(Get-Monitors) | Where-Object { $(if ($name) { $_.Name -eq $name } else { $_.L -eq $x -and $_.T -eq $y }) } | Select-Object -First 1; $m -and $m.Dpi -eq $want } 25)
 }
 
-# The scaling a test changed is written to a backup file first (screen position and its percent before the test) and the file is deleted once the
-# scaling is back: one that is still there means a run was stopped (window closed, power loss) before it could put the scaling back.
-$script:ScaleBackup = Join-Path $root '.claude\scratch-archive\display-scale-backup.txt'
-function Save-ScaleBackup([int]$x, [int]$y, [int]$percent) {
-  New-Item -ItemType Directory -Force (Split-Path $script:ScaleBackup) | Out-Null
-  [IO.File]::WriteAllText($script:ScaleBackup, "$x,$y,$percent")
+# The scaling a test changed is written to a backup file first (screen position, its percent before the test and its device name) and the file is deleted once
+# the scaling is back: one that is still there means a run was stopped (window closed, power loss) before it could put the scaling back.
+$script:ScaleBackup = Join-Path $archive 'display-scale-backup.txt'
+# Never replaces a backup that is still there (that one holds the true original; the new value is already the changed one). False = do not change anything.
+function Save-ScaleBackup([int]$x, [int]$y, [int]$percent, [string]$name = '') {
+  if (Test-Path -LiteralPath $script:ScaleBackup) {
+    Warn 'scaling' "an earlier scaling backup is still there ($($script:ScaleBackup)) because it could not be applied: nothing was changed. Put the scaling back in Windows' settings, then delete that file."
+    return $false
+  }
+  Write-FileAtomic $script:ScaleBackup "$x,$y,$percent,$name"
+  return $true
 }
 function Clear-ScaleBackup([bool]$restored) { if ($restored) { Remove-Item -LiteralPath $script:ScaleBackup -Force -ErrorAction SilentlyContinue } }
+# Puts a screen's scaling back, tries twice, and says so loudly when it did not work. Returns whether the scaling is back (read again afterwards).
+function Restore-DisplayScale([int]$x, [int]$y, [int]$percent, [string]$name, [string]$what) {
+  [void](Set-DisplayScale $x $y $percent $name)
+  Start-Sleep 5
+  $now = Find-DisplayScale $x $y $name
+  if (-not ($now -and $now.Percent -eq $percent)) {
+    [void](Set-DisplayScale $x $y $percent $name)
+    Start-Sleep 5
+    $now = Find-DisplayScale $x $y $name
+  }
+  $ok = [bool]($now -and $now.Percent -eq $percent)
+  if (-not $ok) { Write-Host ">>> THE SCALING OF $what IS NOT BACK AT $percent%. Set it in Windows' settings (Settings > System > Display > Scale). The backup stays in $($script:ScaleBackup) and is tried again at the next start." }
+  return $ok
+}
 
 # The same for any screen (by the top-left of its physical rectangle).
 function Auto-ScaleAt([int]$x, [int]$y, [int]$percent, [string]$what, [scriptblock]$tests) {
-  $orig = Get-DisplayScales | Where-Object { $_.X -eq $x -and $_.Y -eq $y } | Select-Object -First 1
+  $orig = Find-DisplayScale $x $y
   if (-not $orig) { Warn 'scaling' "the scaling of $what could not be read: $percent% skipped"; return }
   if ($orig.Percent -eq $percent) { Warn 'scaling' "$what is at $percent% already: skipped"; return }
   if ($orig.Max -lt $percent) { Warn 'scaling' "$percent% is not offered for $what (up to $($orig.Max)%): skipped"; return }
   Write-Host ""
   Write-Host "----- $what at $percent% (set by the script; it is $($orig.Percent)% now and will be put back) -----"
-  Save-ScaleBackup $x $y $orig.Percent
+  if (-not (Save-ScaleBackup $orig.X $orig.Y $orig.Percent $orig.Name)) { return }
   try {
-    if (-not (Set-DisplayScale $x $y $percent)) { Warn 'scaling' "$what did not switch to $percent%: its tests were skipped"; return }
+    if (-not (Set-DisplayScale $orig.X $orig.Y $percent $orig.Name)) { Warn 'scaling' "$what did not switch to $percent%: its tests were skipped"; return }
     Write-Host "reached: $percent% (letting Windows settle for 8 s)"
     Start-Sleep 8
     $script:CheckTag = " [$what $percent%]"
     try { & $tests } catch { Check 'runner' "a test in this state stopped with an error" $false "$_" } finally { $script:CheckTag = '' }
   } finally {
-    [void](Set-DisplayScale $x $y $orig.Percent)
-    Start-Sleep 5
-    $now = Get-DisplayScales | Where-Object { $_.X -eq $x -and $_.Y -eq $y } | Select-Object -First 1
-    Check 'scaling' "$what is back at $($orig.Percent)% after the $percent% tests" ($now -and $now.Percent -eq $orig.Percent) $(if ($now) { "now $($now.Percent)%" } else { 'unknown' })
-    Clear-ScaleBackup ([bool]($now -and $now.Percent -eq $orig.Percent))
+    $back = Restore-DisplayScale $orig.X $orig.Y $orig.Percent $orig.Name $what
+    $now = Find-DisplayScale $orig.X $orig.Y $orig.Name
+    Check 'scaling' "$what is back at $($orig.Percent)% after the $percent% tests" $back $(if ($now) { "now $($now.Percent)%" } else { 'unknown' })
+    Clear-ScaleBackup $back
   }
 }
 
 # One scaling state of the main screen, set by the script: its tests run, and the original scaling is put back and checked.
 function Auto-Scale([int]$percent, [scriptblock]$tests) {
   $primary = @(Get-Monitors) | Where-Object { $_.Primary } | Select-Object -First 1
-  $orig = Get-DisplayScales | Where-Object { $_.X -eq $primary.L -and $_.Y -eq $primary.T } | Select-Object -First 1
+  $orig = Find-DisplayScale $primary.L $primary.T $primary.Name
   if (-not $orig) { Warn 'scaling' "the scaling of the main screen could not be read: $percent% skipped"; return }
   if ($orig.Max -lt $percent) { Warn 'scaling' "$percent% is not offered for the main screen (up to $($orig.Max)%): skipped"; return }
   Write-Host ""
   Write-Host "----- main screen scaling $percent% (set by the script; it is $($orig.Percent)% now and will be put back) -----"
-  Save-ScaleBackup $primary.L $primary.T $orig.Percent
+  if (-not (Save-ScaleBackup $orig.X $orig.Y $orig.Percent $orig.Name)) { return }
   try {
-    if (-not (Set-DisplayScale $primary.L $primary.T $percent)) { Warn 'scaling' "the main screen did not switch to $percent%: its tests were skipped"; return }
+    if (-not (Set-DisplayScale $orig.X $orig.Y $percent $orig.Name)) { Warn 'scaling' "the main screen did not switch to $percent%: its tests were skipped"; return }
     Write-Host "reached: $percent% (letting Windows settle for 8 s)"
     Start-Sleep 8
     $script:CheckTag = " [main screen $percent%]"
     try { & $tests } catch { Check 'runner' "a test in this state stopped with an error" $false "$_" } finally { $script:CheckTag = '' }
   } finally {
-    [void](Set-DisplayScale $primary.L $primary.T $orig.Percent)
-    Start-Sleep 5
-    $now = Get-DisplayScales | Where-Object { $_.X -eq $primary.L -and $_.Y -eq $primary.T } | Select-Object -First 1
-    Check 'scaling' "the main screen's scaling is back at $($orig.Percent)% after the $percent% tests" ($now -and $now.Percent -eq $orig.Percent) $(if ($now) { "now $($now.Percent)%" } else { 'unknown' })
-    Clear-ScaleBackup ([bool]($now -and $now.Percent -eq $orig.Percent))
+    $back = Restore-DisplayScale $orig.X $orig.Y $orig.Percent $orig.Name 'the main screen'
+    $now = Find-DisplayScale $orig.X $orig.Y $orig.Name
+    Check 'scaling' "the main screen's scaling is back at $($orig.Percent)% after the $percent% tests" $back $(if ($now) { "now $($now.Percent)%" } else { 'unknown' })
+    Clear-ScaleBackup $back
   }
 }
 
@@ -2204,8 +2467,15 @@ function Auto-Scale([int]$percent, [scriptblock]$tests) {
 # StuckRects3 holds the taskbar's edge (byte 12: 0 left, 1 top, 2 right, 3 bottom) and auto-hide (byte 8, bit 0). The original value is copied to a backup file first
 # and put back (and Explorer restarted) in a finally block. A Windows version that ignores the setting is reported as such, not as a failure.
 # Restarts Explorer (the taskbar and the desktop live in the same process as the File Explorer windows, so those close too): the folders that are open are
-# noted first and opened again afterwards.
+# noted first and opened again afterwards. Anything that is running in a File Explorer window (a copy, a move, a delete) is interrupted, so the first restart of a
+# run is announced and given a few seconds (Ctrl+C stops the run before anything is touched).
+$script:ExplorerWarned = $false
 function Restart-Explorer {
+  if (-not $script:ExplorerWarned) {
+    $script:ExplorerWarned = $true
+    Say 'WINDOWS EXPLORER IS ABOUT TO BE RESTARTED (taskbar, desktop and every open File Explorer window close for a few seconds; folders are opened again). A copy, move or delete that is running in a File Explorer window will be INTERRUPTED. Finish or cancel those now, or press Ctrl+C within 15 seconds to stop this run.'
+    Start-Sleep 15
+  }
   $open = @()
   try { $open = @((New-Object -ComObject Shell.Application).Windows() | ForEach-Object { $u = $_.LocationURL; if ($u -like 'file:///*') { [Uri]::UnescapeDataString($u.Substring(8)) -replace '/', '\' } } | Where-Object { $_ }) } catch { }
   Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
@@ -2213,38 +2483,63 @@ function Restart-Explorer {
   if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer.exe }
   if ($open.Count -gt 0) { Start-Sleep 3; foreach ($d in $open) { if (Test-Path -LiteralPath $d) { Start-Process explorer.exe -ArgumentList @($d) } } }
 }
-$script:TaskbarBackup = Join-Path $root '.claude\scratch-archive\taskbar-settings-backup.txt'
-$script:MmTaskbarBackup = Join-Path $root '.claude\scratch-archive\mmtaskbar-backup.txt'
+$script:TaskbarBackup = Join-Path $archive 'taskbar-settings-backup.txt'
+$script:MmTaskbarBackup = Join-Path $archive 'mmtaskbar-backup.txt'
+$script:ImeState = Join-Path $archive 'ime-state.json'
+# A backup file that cannot be read (empty or cut short by a power loss) is set aside once, so it does not warn at every start.
+function Set-UnreadableAside([string]$path) { try { Move-Item -LiteralPath $path -Destination ($path + '.unreadable') -Force -ErrorAction Stop } catch { } }
 # The backup files are deleted once the setting is back. One that is still there means an earlier run was stopped before it could put the setting back:
-# do it now, and say so.
+# do it now, and say so. Everything an earlier run could leave behind is handled here, and this runs before the preflight: your settings first, then the
+# display scaling, the taskbar, the test's autostart value, the language list and features, and the wake-up task.
 function Restore-LeftoverSettings {
+  Restore-LeftoverConfig
   if ($script:ScaleBackup -and (Test-Path -LiteralPath $script:ScaleBackup)) {
-    try {
-      $v = ((Get-Content -LiteralPath $script:ScaleBackup -Raw).Trim() -split ',') | ForEach-Object { [int]$_ }
-      if (Set-DisplayScale $v[0] $v[1] $v[2]) {
-        Remove-Item -LiteralPath $script:ScaleBackup -Force
-        Warn 'runner' "an earlier run was stopped before it put a screen's scaling back: it is back at $($v[2])% now"
-      } else { Warn 'runner' "an earlier run left a screen's scaling changed and it could not be put back to $($v[2])% (backup kept: $($script:ScaleBackup))" }
-    } catch { Warn 'runner' "the scaling backup of an earlier run could not be applied: $_ ($($script:ScaleBackup))" }
+    $v = $null
+    try { $v = @((Get-Content -LiteralPath $script:ScaleBackup -Raw -ErrorAction Stop).Trim() -split ','); [void][int]$v[0]; [void][int]$v[1]; [void][int]$v[2] } catch { $v = $null; Warn 'runner' "the scaling backup of an earlier run is empty or damaged and was set aside ($($script:ScaleBackup).unreadable): check the scaling in Windows' settings"; Set-UnreadableAside $script:ScaleBackup }
+    if ($v) {
+      try {
+        $vn = if ($v.Count -ge 4) { [string]$v[3] } else { '' }
+        if (Restore-DisplayScale ([int]$v[0]) ([int]$v[1]) ([int]$v[2]) $vn 'a screen') {
+          Remove-Item -LiteralPath $script:ScaleBackup -Force
+          Warn 'runner' "an earlier run was stopped before it put a screen's scaling back: it is back at $($v[2])% now"
+        } else { Warn 'runner' "an earlier run left a screen's scaling changed and it could not be put back to $($v[2])% (backup kept: $($script:ScaleBackup))" }
+      } catch { Warn 'runner' "the scaling backup of an earlier run could not be applied: $_ ($($script:ScaleBackup))" }
+    }
   }
   if (Test-Path -LiteralPath $script:TaskbarBackup) {
     try {
       $bytes = [byte[]]((Get-Content -LiteralPath $script:TaskbarBackup -Raw).Trim() -split '-' | ForEach-Object { [Convert]::ToByte($_, 16) })
+      if ($bytes.Count -lt 13) { throw 'the backup is too short' }
       Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3' -Name Settings -Value $bytes
       Restart-Explorer; Start-Sleep 6
       Remove-Item -LiteralPath $script:TaskbarBackup -Force
       Warn 'runner' 'an earlier run was stopped before it put the taskbar setting back: it was restored from its backup now'
-    } catch { Warn 'runner' "the taskbar backup of an earlier run could not be applied: $_ ($($script:TaskbarBackup))" }
+    } catch { Warn 'runner' "the taskbar backup of an earlier run could not be applied: $_ ($($script:TaskbarBackup))"; if (-not (Test-Path -LiteralPath $script:TaskbarBackup) -or (Get-Item -LiteralPath $script:TaskbarBackup).Length -lt 20) { Set-UnreadableAside $script:TaskbarBackup } }
   }
   if (Test-Path -LiteralPath $script:MmTaskbarBackup) {
     try {
       $v = (Get-Content -LiteralPath $script:MmTaskbarBackup -Raw).Trim(); $k = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+      if ($v -ne 'absent' -and $v -notmatch '^\d+$') { throw 'the backup is empty or damaged' }
       if ($v -eq 'absent') { Remove-ItemProperty -Path $k -Name MMTaskbarEnabled -ErrorAction SilentlyContinue } else { Set-ItemProperty -Path $k -Name MMTaskbarEnabled -Type DWord -Value ([int]$v) }
       Restart-Explorer; Start-Sleep 6
       Remove-Item -LiteralPath $script:MmTaskbarBackup -Force
       Warn 'runner' 'an earlier run was stopped before it put the "taskbar on all displays" setting back: it was restored from its backup now'
-    } catch { Warn 'runner' "the taskbar-on-all-displays backup of an earlier run could not be applied: $_" }
+    } catch { Warn 'runner' "the taskbar-on-all-displays backup of an earlier run could not be applied: $_ ($($script:MmTaskbarBackup))"; Set-UnreadableAside $script:MmTaskbarBackup }
   }
+  # the test's own "Start with Windows" value (the qol suite leaves it on at the end of its scenario, by design, and removes it afterwards)
+  try {
+    $rk = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    if ($null -ne (Get-ItemProperty -Path $rk -Name 'HUDshell-test' -ErrorAction SilentlyContinue)) {
+      Remove-ItemProperty -Path $rk -Name 'HUDshell-test' -ErrorAction Stop
+      Warn 'runner' 'an earlier run left its test-only "Start with Windows" value (HUDshell-test) behind: it was removed (your own HUDshell value was not touched)'
+    }
+  } catch { Warn 'runner' "the test-only Start with Windows value could not be removed: $_" }
+  # a wake-up task of an interrupted sleep test
+  try {
+    $tasks = @(Get-ScheduledTask -TaskName 'HUDshell-test-wake-*' -ErrorAction SilentlyContinue)
+    foreach ($t in $tasks) { Unregister-ScheduledTask -TaskName $t.TaskName -Confirm:$false -ErrorAction Stop; Warn 'runner' "an earlier run left its wake-up task ($($t.TaskName)): it was removed" }
+  } catch { Warn 'runner' "a leftover wake-up task could not be removed: $_" }
+  Restore-LeftoverIme
 }
 
 function Set-TaskbarEdge([int]$edge, [bool]$hide) {
@@ -2261,8 +2556,9 @@ function Auto-Taskbar([string]$tag, [int]$edge, [scriptblock]$tests) {
   $k = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3'
   $orig = [byte[]](Get-ItemProperty $k).Settings
   $backup = $script:TaskbarBackup
-  New-Item -ItemType Directory -Force (Split-Path $backup) | Out-Null
-  [IO.File]::WriteAllText($backup, ([BitConverter]::ToString($orig)))
+  # a backup that is still there holds the true original: never replace it with the current (possibly changed) value
+  if (Test-Path -LiteralPath $backup) { Warn 'taskbar' "an earlier taskbar backup is still there ($backup) because it could not be applied: nothing was changed. Put the taskbar back in Windows' settings, then delete that file."; return }
+  Write-FileAtomic $backup ([BitConverter]::ToString($orig))
   Write-Host ""
   Write-Host "----- taskbar $tag (set by the script through the registry; the original setting is backed up and will be put back) -----"
   try {
@@ -2288,13 +2584,68 @@ function Auto-Taskbar([string]$tag, [int]$edge, [scriptblock]$tests) {
 # Elevated commands are passed as an encoded command (Base64 of UTF-16), never written to a script file in %TEMP%: another program running as the same user
 # could change such a file between it being written and the Windows prompt being accepted. Each value is quoted as a literal.
 function ConvertTo-PsLiteral([string]$s) { "'" + ($s -replace "'", "''") + "'" }
-function Invoke-Elevated([string]$command) {
+# Runs a command in an elevated Windows PowerShell (full path: a powershell.exe in the current folder is never used). Returns $false when it did not finish
+# within $timeoutSec (a stalled language install would otherwise block the run forever); the prompt being declined raises an error, as before.
+function Invoke-Elevated([string]$command, [int]$timeoutSec = 900) {
   $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
-  Start-Process powershell -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList @('-NoProfile', '-EncodedCommand', $enc)
+  $ps51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+  $pr = Start-Process $ps51 -Verb RunAs -WindowStyle Hidden -PassThru -ArgumentList @('-NoProfile', '-EncodedCommand', $enc)
+  if ($pr -and -not $pr.WaitForExit($timeoutSec * 1000)) { Warn 'elevated' "the elevated PowerShell did not finish within $timeoutSec s: not waiting any longer"; return $false }
+  return $true
 }
 # A file name nobody can guess or prepare in advance (the elevated helper writes its result there).
 function New-TempResultPath([string]$what) { Join-Path $env:TEMP ("hudshell-$what-" + [guid]::NewGuid().ToString('N') + '.txt') }
+# The language ids Windows reports as installed, or $null when that cannot be read.
+function Get-InstalledLanguageIds { try { return @(Get-InstalledLanguage -ErrorAction Stop | ForEach-Object { $_.LanguageId }) } catch { return $null } }
+# Remembers what the test is about to change, in the archive folder: the language list as it is now (tags and input methods) and the language features the test
+# will install (only ones that are not installed yet). A later run puts the list back and removes those features after a crash.
+function Save-ImeState($origList, [string[]]$planned) {
+  $entries = @($origList | ForEach-Object { [pscustomobject]@{ tag = [string]$_.LanguageTag; tips = @($_.InputMethodTips | ForEach-Object { [string]$_ }) } })
+  Write-FileAtomic $script:ImeState (ConvertTo-Json -Depth 5 -InputObject ([pscustomobject]@{ list = $entries; planned = @($planned) }))
+}
+# Makes the language list from remembered entries (tag + input methods).
+function Set-LanguageListFromEntries($entries) {
+  $list = $null
+  foreach ($e in @($entries)) {
+    $one = New-WinUserLanguageList -Language ([string]$e.tag)
+    $one[0].InputMethodTips.Clear()
+    foreach ($t in @($e.tips)) { if ($t) { $one[0].InputMethodTips.Add([string]$t) } }
+    if ($null -eq $list) { $list = $one } else { $list.Add($one[0]) }
+  }
+  if ($null -ne $list) { Set-WinUserLanguageList $list -Force }
+}
+# Removes language features through one elevated prompt. True when the result file says exactly "done" (an error text that merely contains the word does not count).
+function Uninstall-ImeLanguages([string[]]$langs) {
+  $txt = New-TempResultPath 'ime-uninstall'
+  $cmd = 'try { foreach ($l in @(' + (($langs | ForEach-Object { ConvertTo-PsLiteral $_ }) -join ',') + ')) { Uninstall-Language -Language $l -ErrorAction Stop | Out-Null }; ''done'' | Set-Content -LiteralPath ' + (ConvertTo-PsLiteral $txt) + ' } catch { "error: $_" | Set-Content -LiteralPath ' + (ConvertTo-PsLiteral $txt) + ' }'
+  Remove-Item $txt -ErrorAction SilentlyContinue
+  Say 'A Windows prompt will ask once more to remove the language feature(s) again. Accept it (Yes).'
+  try { [void](Invoke-Elevated $cmd) } catch { Warn 'ime' 'the removal prompt was declined: the language feature(s) are still installed (remove them in Settings > Time & language)' }
+  $res = if (Test-Path -LiteralPath $txt) { [string](Get-Content -LiteralPath $txt -Raw -ErrorAction SilentlyContinue) } else { '' }
+  Remove-Item -LiteralPath $txt -ErrorAction SilentlyContinue
+  $ids = Get-InstalledLanguageIds
+  $gone = ($null -ne $ids) -and (@($langs | Where-Object { $ids -contains $_ }).Count -eq 0)
+  return (($res.Trim() -ceq 'done') -and ($gone -or $null -eq $ids))
+}
+# After a run that was stopped while the IME test had changed the language list or installed language features: put both back (one elevated prompt for the features).
+function Restore-LeftoverIme {
+  if (-not (Test-Path -LiteralPath $script:ImeState)) { return }
+  try {
+    $st = Get-Content -LiteralPath $script:ImeState -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    if ($st.list) { Set-LanguageListFromEntries $st.list }
+    $ids = Get-InstalledLanguageIds
+    $planned = @($st.planned | Where-Object { $_ })
+    $still = @($planned | Where-Object { $null -eq $ids -or $ids -contains $_ })
+    $ok = $true
+    if ($still.Count -gt 0) { $ok = Uninstall-ImeLanguages $still }
+    if ($ok) { Remove-Item -LiteralPath $script:ImeState -Force; Warn 'runner' "an earlier run was stopped during the input method test: your language list was put back and the language feature(s) it had installed ($($planned -join ', ')) were removed" }
+    else { Warn 'runner' "the language features an earlier input method test installed ($($still -join ', ')) could not be removed: remove them in Settings > Time & language (backup kept: $($script:ImeState))" }
+  } catch { Warn 'runner' "the language backup of an earlier run could not be applied: $_ ($($script:ImeState))"; Set-UnreadableAside $script:ImeState }
+}
+# True while an IME test has changed (or may have changed) something that Remove-ImeAfterTest must undo, also when Install-ImeForTest returned $false.
+$script:ImeTouched = $false
 function Install-ImeForTest([string[]]$langs = @('ja-JP')) {
+  $script:ImeTouched = $false
   $script:ImeOrigObj = Get-WinUserLanguageList
   $script:ImeOrigList = @($script:ImeOrigObj | ForEach-Object { $_.LanguageTag })
   # Only the language features that are not installed yet are installed, and only those are removed afterwards: one the person already had stays.
@@ -2303,43 +2654,55 @@ function Install-ImeForTest([string[]]$langs = @('ja-JP')) {
   catch { Warn 'ime' "the installed languages could not be read ($_): no IME test, so nothing is installed or removed"; return $false }
   $missing = @($langs | Where-Object { $had -notcontains $_ })
   Write-Host "language list now: $($script:ImeOrigList -join ', '); installed already: $(@($langs | Where-Object { $had -contains $_ }) -join ', '); installing: $($missing -join ', ')"
-  if ($missing.Count -eq 0) {
-    $l = Get-WinUserLanguageList; foreach ($t in $langs) { if (@($l | ForEach-Object { $_.LanguageTag }) -notcontains $t) { $l.Add($t) } }; Set-WinUserLanguageList $l -Force
+  # recorded before anything is changed (a stopped run is then repaired at the next start) and for every language that is about to be installed, also those that
+  # a failed or partial install may leave behind
+  try { Save-ImeState $script:ImeOrigObj $missing } catch { Warn 'ime' "the language backup could not be written ($_): no IME test"; return $false }
+  $script:ImeTouched = $true
+  $script:ImeLangs = $missing
+  try {
+    if ($missing.Count -eq 0) {
+      $l = Get-WinUserLanguageList; foreach ($t in $langs) { if (@($l | ForEach-Object { $_.LanguageTag }) -notcontains $t) { $l.Add($t) } }; Set-WinUserLanguageList $l -Force
+      Start-Sleep 5
+      return $true
+    }
+    $txt = New-TempResultPath 'ime-install'
+    $cmd = 'try { foreach ($l in @(' + (($missing | ForEach-Object { ConvertTo-PsLiteral $_ }) -join ',') + ')) { Install-Language -Language $l -ErrorAction Stop | Out-Null }; ''done'' | Set-Content -LiteralPath ' + (ConvertTo-PsLiteral $txt) + ' } catch { "error: $_" | Set-Content -LiteralPath ' + (ConvertTo-PsLiteral $txt) + ' }'
+    Remove-Item $txt -ErrorAction SilentlyContinue
+    Say ('A Windows prompt will ask to allow a PowerShell window (it installs the language feature(s) for the IME test: ' + ($missing -join ', ') + '). Accept it (Yes).')
+    try { [void](Invoke-Elevated $cmd) } catch { Warn 'ime' 'the install prompt was declined: no IME test'; return $false }
+    $res = if (Test-Path -LiteralPath $txt) { [string](Get-Content -LiteralPath $txt -Raw -ErrorAction SilentlyContinue) } else { '' }
+    Remove-Item -LiteralPath $txt -ErrorAction SilentlyContinue
+    # what really got installed (a partial install is cleaned up by Remove-ImeAfterTest)
+    $nowIds = Get-InstalledLanguageIds
+    $got = if ($null -eq $nowIds) { @() } else { @($missing | Where-Object { $nowIds -contains $_ }) }
+    if ($res.Trim() -cne 'done') { Warn 'ime' ("installing the language feature did not work" + $(if ($got.Count -gt 0) { " (partly installed: $($got -join ', '); it is removed again)" } else { '' }) + ": " + ($res -replace '\s+', ' ')); return $false }
+    if ($got.Count -ne $missing.Count) { Warn 'ime' "the install said it was done but $($missing -join ', ') is not (all) installed: no IME test"; return $false }
+    # add the languages to the language list (it is put back exactly afterwards)
+    $l = Get-WinUserLanguageList; foreach ($t in $missing) { if (@($l | ForEach-Object { $_.LanguageTag }) -notcontains $t) { $l.Add($t) } }; Set-WinUserLanguageList $l -Force
     Start-Sleep 5
     return $true
-  }
-  $langs = $missing
-  $txt = New-TempResultPath 'ime-install'
-  $cmd = 'try { foreach ($l in @(' + (($langs | ForEach-Object { ConvertTo-PsLiteral $_ }) -join ',') + ')) { Install-Language -Language $l -ErrorAction Stop | Out-Null }; ''done'' | Set-Content -LiteralPath ' + (ConvertTo-PsLiteral $txt) + ' } catch { "error: $_" | Set-Content -LiteralPath ' + (ConvertTo-PsLiteral $txt) + ' }'
-  Remove-Item $txt -ErrorAction SilentlyContinue
-  Say ('A Windows prompt will ask to allow a PowerShell window (it installs the language feature(s) for the IME test: ' + ($langs -join ', ') + '). Accept it (Yes).')
-  try { Invoke-Elevated $cmd } catch { Warn 'ime' 'the install prompt was declined: no IME test'; return $false }
-  $res = if (Test-Path $txt) { Get-Content $txt -Raw } else { '' }
-  Remove-Item -LiteralPath $txt -ErrorAction SilentlyContinue
-  if ($res -notmatch 'done') { Warn 'ime' ("installing the language feature did not work: " + ($res -replace '\s+', ' ')); return $false }
-  $script:ImeLangs = $langs
-  # add the languages to the language list (it is put back exactly afterwards)
-  $l = Get-WinUserLanguageList; foreach ($t in $langs) { if (@($l | ForEach-Object { $_.LanguageTag }) -notcontains $t) { $l.Add($t) } }; Set-WinUserLanguageList $l -Force
-  Start-Sleep 5
-  return $true
+  } catch { Warn 'ime' "the IME test setup stopped with an error: $_"; return $false }
 }
 
 function Remove-ImeAfterTest {
-  if ($script:ImeOrigObj) { Set-WinUserLanguageList $script:ImeOrigObj -Force }
-  $langs = @($script:ImeLangs)
+  $listBack = $true
+  if ($script:ImeOrigObj) { try { Set-WinUserLanguageList $script:ImeOrigObj -Force } catch { $listBack = $false; Warn 'ime' "your language list could not be put back: $_" } }
   $now = @((Get-WinUserLanguageList) | ForEach-Object { $_.LanguageTag })
-  Check 'ime' 'your language list is back to what it was before the test' (($now -join ',') -eq ($script:ImeOrigList -join ',')) ("was " + ($script:ImeOrigList -join ',') + ", now " + ($now -join ','))
-  if ($langs.Count -eq 0) { Write-Host 'the language feature(s) were installed before the test: nothing to remove'; return }
-  $txt = New-TempResultPath 'ime-uninstall'
-  $cmd = 'try { foreach ($l in @(' + (($langs | ForEach-Object { ConvertTo-PsLiteral $_ }) -join ',') + ')) { Uninstall-Language -Language $l -ErrorAction Stop | Out-Null }; ''done'' | Set-Content -LiteralPath ' + (ConvertTo-PsLiteral $txt) + ' } catch { "error: $_" | Set-Content -LiteralPath ' + (ConvertTo-PsLiteral $txt) + ' }'
-  Remove-Item $txt -ErrorAction SilentlyContinue
-  Say 'A Windows prompt will ask once more to remove the language feature(s) again. Accept it (Yes).'
-  try { Invoke-Elevated $cmd } catch { Warn 'ime' 'the removal prompt was declined: the language feature(s) are still installed (remove them in Settings > Time & language)' }
-  $removed = (Test-Path $txt) -and ((Get-Content $txt -Raw) -match 'done')
-  $detail = if ($removed) { '' } else { ((Get-Content $txt -ErrorAction SilentlyContinue) -join ' ') }
-  Remove-Item -LiteralPath $txt -ErrorAction SilentlyContinue
+  $listSame = (($now -join ',') -eq ($script:ImeOrigList -join ','))
+  Check 'ime' 'your language list is back to what it was before the test' ($listBack -and $listSame) ("was " + ($script:ImeOrigList -join ',') + ", now " + ($now -join ','))
+  # only features that are installed now (a partial install leaves some of them) and that the test planned to install
+  $ids = Get-InstalledLanguageIds
+  $langs = @(@($script:ImeLangs) | Where-Object { $_ -and ($null -eq $ids -or $ids -contains $_) })
+  if ($langs.Count -eq 0) {
+    Write-Host 'the language feature(s) were installed before the test (or none was installed): nothing to remove'
+    if ($listBack -and $listSame) { Remove-Item -LiteralPath $script:ImeState -Force -ErrorAction SilentlyContinue }
+    $script:ImeLangs = @(); $script:ImeTouched = $false
+    return
+  }
+  $removed = Uninstall-ImeLanguages $langs
   $script:ImeLangs = @()
-  Check 'ime' 'the language feature(s) added for the test were removed again' $removed $detail
+  Check 'ime' 'the language feature(s) added for the test were removed again' $removed ''
+  if ($removed -and $listBack -and $listSame) { Remove-Item -LiteralPath $script:ImeState -Force -ErrorAction SilentlyContinue; $script:ImeTouched = $false }
 }
 
 # ---- a real game (MANUAL) -----------------------------------------------------------------------------------------------------------------------
@@ -2348,6 +2711,9 @@ function Remove-ImeAfterTest {
 
 # PresentMon (a free frame-time tool from Intel's GameTechDev, MIT), a pinned release kept in a git-ignored folder. It is run elevated, so it is only run when
 # its SHA256 equals the one pinned here (the value GitHub publishes for that release asset, checked 2026-11-25); any other file is deleted, never run.
+# A limit that a script of the same user cannot remove: the file is copied into a fresh folder and hashed again right before the prompt, but the prompt can stay
+# open for a long time and the file is opened again when it is accepted, so another program running as the same user could replace the copy in between (a folder
+# of the same user cannot be made safe from that user). That narrows the window; it does not close it. The copy is deleted afterwards.
 $script:PresentMonTag = 'v2.6.0'
 $script:PresentMonName = 'PresentMon-2.6.0-x64.exe'
 $script:PresentMonSha256 = 'B2A706BC6AD475749E3B7E3409263AA1E6906D45BDCF993F6DBC0F660188F1AF'
@@ -2479,7 +2845,7 @@ function Suite-GameSession {
   $pm = Get-PresentMon
   Stop-HUDshell
   GTSave
-  $p = $null
+  $p = $null; $pmRun = $null; $pmOut = $null
   try {
     $n = LineCount $log
     $at = "{0},{1}" -f ($m.L + 200), ($m.T + 200)
@@ -2512,8 +2878,11 @@ function Suite-GameSession {
     # grab and release: HUDshell takes the keyboard, then gives it back to the game
     [GT]::Hotkey(0x47); Start-Sleep -Milliseconds 1800
     $grabbed = [GT]::IsFg($h)
-    foreach ($ch in 'echo GAMEGRAB'.ToCharArray()) { [GT]::Key([byte][char]::ToUpper($ch)); Start-Sleep -Milliseconds 40 }
-    [GT]::Key(0x0D); Start-Sleep -Milliseconds 1500
+    # the letters and Enter go to whoever is in front: when the grab did not work that is the game, so nothing is typed
+    if ($grabbed) {
+      foreach ($ch in 'echo GAMEGRAB'.ToCharArray()) { [GT]::Key([byte][char]::ToUpper($ch)); Start-Sleep -Milliseconds 40 }
+      [GT]::Key(0x0D); Start-Sleep -Milliseconds 1500
+    } else { Write-Host 'HUDshell did not get the keyboard: nothing was typed (the game is in front)' }
     $screen = Last-Screen @(Cut $log $n)
     [GT]::Hotkey(0x47); Start-Sleep -Milliseconds 2000
     Check 'gamesession' 'Ctrl+Alt+G takes the keyboard over the game: HUDshell is in front and typing reaches its terminal' ($grabbed -and $screen -match 'GAMEGRAB') $(if ($grabbed) { 'in front' } else { 'not in front' })
@@ -2528,10 +2897,14 @@ function Suite-GameSession {
     elseif ($pm) {
       Write-Host ""
       Say 'A Windows prompt will ask to allow PresentMon (frame-time tool). Accept it (Yes). Then keep your hands off while it measures: 3 x 60 seconds.'
-      $csv = Join-Path $scratch 'presentmon.csv'
-      Remove-Item -LiteralPath $csv -ErrorAction SilentlyContinue
+      # The elevated tool writes its CSV into a fresh folder under %TEMP% that this script creates now (random name, not the short-named scratch folder); it is
+      # deleted when the file has been read.
+      $pmOut = Join-Path $env:TEMP ('hudshell-pm-out-' + [guid]::NewGuid().ToString('N'))
+      New-Item -ItemType Directory -Force $pmOut | Out-Null
+      $csv = Join-Path $pmOut 'presentmon.csv'
       Stop-HUDshell
-      # the elevated copy is made in a new folder and hashed again just before the prompt: the checked file cannot be swapped in between
+      # The elevated copy is made in a new folder and hashed again just before the prompt. That narrows the time in which it could be swapped but does not
+      # close it (see the note at Get-PresentMon).
       $pmRun = Join-Path $env:TEMP ('hudshell-pm-' + [guid]::NewGuid().ToString('N'))
       New-Item -ItemType Directory -Force $pmRun | Out-Null
       $pmExe = Join-Path $pmRun $script:PresentMonName
@@ -2560,7 +2933,9 @@ function Suite-GameSession {
           $cols = $rows[0].PSObject.Properties.Name
           $ftCol = $cols | Where-Object { $_ -in 'MsBetweenPresents', 'FrameTime', 'msBetweenPresents' } | Select-Object -First 1
           $tCol = $cols | Where-Object { $_ -in 'TimeInSeconds', 'TimeInMs', 'CPUStartTime', 'Time' } | Select-Object -First 1
-          $tScale = if ($tCol -eq 'TimeInMs') { 0.001 } else { 1.0 }
+          # the time column is in seconds (TimeInSeconds) or in milliseconds (TimeInMs; CPUStartTime in newer versions): the capture lasts at most 230 s, so a larger value can only be milliseconds
+          $tMax = if ($tCol) { ($rows | ForEach-Object { [double]$_.$tCol } | Measure-Object -Maximum).Maximum } else { 0 }
+          $tScale = if ($tCol -eq 'TimeInMs' -or $tMax -gt 1000) { 0.001 } else { 1.0 }
           if ($ftCol -and $tCol) {
             $slice = { param($from, $to) $f = ($from - $capT0).TotalSeconds; $e = ($to - $capT0).TotalSeconds; @($rows | Where-Object { ([double]$_.$tCol * $tScale) -ge $f -and ([double]$_.$tCol * $tScale) -le $e } | ForEach-Object { [double]$_.$ftCol }) }
             $A = Frame-Stats (& $slice $capT0.AddSeconds(8) $aEnd); $B = Frame-Stats (& $slice $bStart $bEnd); $C = Frame-Stats (& $slice $cStart $cEnd)
@@ -2577,7 +2952,11 @@ function Suite-GameSession {
         } else { Warn 'gamesession' 'PresentMon wrote no frames (the prompt was declined, or the game is not presenting through a supported API): frame times not measured' }
       } else { Warn 'gamesession' 'PresentMon did not start within 90 s (the prompt was declined?): frame times not measured' }
     } else { Warn 'gamesession' 'PresentMon could not be downloaded: frame times not measured' }
-  } finally { Stop-HUDshell; [GT]::RestoreCursor() }
+  } finally {
+    Stop-HUDshell; [GT]::RestoreCursor()
+    # the verified copy and the folder the elevated tool wrote into are not needed any more (the tool ends itself after its timed run; a copy that is still running cannot be deleted)
+    foreach ($d in @($pmRun, $pmOut)) { if ($d -and (Test-Path -LiteralPath $d)) { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue } }
+  }
 }
 
 # ---- a game in exclusive fullscreen (MANUAL) -----------------------------------------------------------------------------------------------------
@@ -2635,9 +3014,9 @@ function Suite-ExclReal {
 # Run the named suites in the current state, each on its own (one that stops with an error does not skip the others).
 # HUDSHELL_EV_ONLY="dpi,snap" runs only those (to repeat part of a state without the rest).
 function Run-State([string[]]$names) {
-  $only = @(($env:HUDSHELL_EV_ONLY -split ',') | ForEach-Object { $_.Trim().ToLower() } | Where-Object { $_ })
+  $only = @(($env:HUDSHELL_EV_ONLY -split ',') | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ })
   foreach ($n in $names) {
-    if ($only.Count -gt 0 -and $only -notcontains $n.ToLower()) { continue }
+    if ($only.Count -gt 0 -and $only -notcontains $n.ToLowerInvariant()) { continue }
     Invoke-Suite $n { & ('Suite-' + $n) }
   }
 }
@@ -2655,7 +3034,7 @@ function Suite-MixScale {
 # parts are separate: `-Suite gamesession` with HUDSHELL_GAME_NOFT=1 and `-Suite sleepresume`.)
 function Suite-Remaining {
   Write-Host "=== remaining: taskbar on the right, the left screen at other scalings, Chinese and Korean input methods ==="
-  $skip = @(($env:HUDSHELL_HW_SKIP -split ',') | ForEach-Object { $_.Trim().ToLower() } | Where-Object { $_ })
+  $skip = @(($env:HUDSHELL_HW_SKIP -split ',') | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ })
   if ($skip -notcontains 'taskbar') { Auto-Taskbar 'on the right' 2 { Run-State 'MaxWork', 'Place', 'Snap' } }
   if ($skip -notcontains 'scaling') {
     $others = @(Get-DisplayScales | Where-Object { -not ($_.X -eq 0 -and $_.Y -eq 0) -and $_.Max -gt 100 } | Sort-Object -Property Percent -Descending)
@@ -2670,7 +3049,7 @@ function Suite-Remaining {
     try {
       $installed = Install-ImeForTest @('zh-CN', 'ko-KR')
       if ($installed) { $script:ImeHkl = @('E00E0804', 'E0120412'); Suite-KbdAny }
-    } finally { $script:ImeHkl = $null; if ($installed) { Remove-ImeAfterTest } }
+    } finally { $script:ImeHkl = $null; if ($installed -or $script:ImeTouched) { Remove-ImeAfterTest } }
   }
 }
 
@@ -2681,14 +3060,15 @@ function Suite-Finale {
   # HUDSHELL_FINALE_NOFT=1 leaves the frame-time part (one more prompt, 4 minutes hands off) out.
   $oldSkip = $env:HUDSHELL_HW_SKIP; $oldNoft = $env:HUDSHELL_GAME_NOFT; $oldPad = $env:HUDSHELL_GAME_PAD
   try {
-    $skip = @(($env:HUDSHELL_HW_SKIP -split ',') | ForEach-Object { $_.Trim().ToLower() } | Where-Object { $_ })
+    $skip = @(($env:HUDSHELL_HW_SKIP -split ',') | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ })
     if ($skip -notcontains 'ime') { $env:HUDSHELL_HW_SKIP = 'taskbar,scaling'; Suite-Remaining; $env:HUDSHELL_HW_SKIP = $oldSkip }
     if ($skip -notcontains 'game') {
       if ($env:HUDSHELL_FINALE_NOFT -eq '1') { $env:HUDSHELL_GAME_NOFT = '1' } else { $env:HUDSHELL_GAME_NOFT = $null }
       $env:HUDSHELL_GAME_PAD = '1'
       Suite-GameSession
     }
-    if ($skip -notcontains 'sleep') {
+    if (($skip -notcontains 'sleep') -and ($env:HUDSHELL_HW_SLEEP_OK -ne '1')) { Warn 'finale' 'real sleep was not run: set HUDSHELL_HW_SLEEP_OK=1 to allow the script to put the computer to sleep' }
+    elseif ($skip -notcontains 'sleep') {
       Say 'LAST STEP, real sleep. NOW: 1) quit the GAME (save first), 2) close the streaming / recording program, 3) stop all audio (music, video, calls). Then keep your hands off. The computer goes to sleep in 90 seconds and wakes itself about 2 minutes later.'
       for ($i = 0; $i -lt 3; $i++) { Start-Sleep 30; try { [console]::Beep(660, 200) } catch { } }
       Suite-SleepResume
@@ -2698,7 +3078,7 @@ function Suite-Finale {
 
 function Suite-Everything {
   Write-Host "=== everything: layouts and IME, scalings, taskbar edges, sleep and resume, a real game, real prompts ==="
-  $skip = @(($env:HUDSHELL_HW_SKIP -split ',') | ForEach-Object { $_.Trim().ToLower() } | Where-Object { $_ })
+  $skip = @(($env:HUDSHELL_HW_SKIP -split ',') | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ })
   if ($skip -notcontains 'layouts') {
     Write-Host ""
     Write-Host "----- keyboard layouts (loaded for the test only) -----"
@@ -2714,7 +3094,7 @@ function Suite-Everything {
         $script:ImeHkl = 'E0010411'
         Suite-KbdAny
       }
-    } finally { $script:ImeHkl = $null; if ($installed) { Remove-ImeAfterTest } }
+    } finally { $script:ImeHkl = $null; if ($installed -or $script:ImeTouched) { Remove-ImeAfterTest } }
   }
   if ($skip -notcontains 'scaling') {
     foreach ($pct in 175, 200, 225) { Auto-Scale $pct { Run-State 'Place', 'Dpi' } }
@@ -2726,6 +3106,7 @@ function Suite-Everything {
   if ($skip -notcontains 'sleep') {
     Write-Host ""
     Write-Host "----- sleep and resume -----"
+    if ($env:HUDSHELL_HW_SLEEP_OK -eq '1') { Say 'Real sleep comes next (forced: no program can refuse). Save your work and close the programs you do not want interrupted (a game, a recording or streaming program, a download), and stop all audio. The computer sleeps about 15 seconds after the test starts.' }
     Suite-SleepResume
   }
   if ($skip -notcontains 'game') {
@@ -2843,6 +3224,9 @@ function Suite-MaxWork {
 # computer is awake again the windows, the web views and the shells must all still work. The wake-up task it creates is removed at the end.
 function Suite-SleepResume {
   Write-Host "=== sleepresume: the computer goes to sleep and wakes up while HUDshell runs ==="
+  # The same consent as in the hardware session, for every way into this suite (everything, finale, sleepresume): the computer is put to sleep with force
+  # (no program can say no, so unsaved work in any program is at risk), and where hibernation is on Windows may hibernate instead of sleeping.
+  if ($env:HUDSHELL_HW_SLEEP_OK -ne '1') { Warn 'sleepresume' 'sleep and resume were not run: set HUDSHELL_HW_SLEEP_OK=1 to allow the script to put the computer to sleep (save your work and close your programs first)'; return }
   Stop-HUDshell
   $taskName = 'HUDshell-test-wake-' + [guid]::NewGuid().ToString('N').Substring(0, 6)
   $p = $null
@@ -2868,6 +3252,11 @@ function Suite-SleepResume {
     Write-Host ""
     Write-Host ">>> The computer goes to sleep in 15 seconds and should wake by itself in about 2 minutes$(if (-not $wakeOk) { ' (no wake-up timer could be set: press a key to wake it)' })."
     Start-Sleep 15
+    # the heartbeat of each window right before the suspend: the shells must count on from THESE values (each window has its own)
+    $preSuspend = @(Cut $log $n)
+    $beatNow = { param($run, $label, $rx) [regex]::Matches((@(Get-LastDump $run $label) -join "`n"), $rx) | ForEach-Object { [int]$_.Groups[1].Value } | Measure-Object -Maximum | Select-Object -ExpandProperty Maximum }
+    $pre1 = & $beatNow $preSuspend 'beat-one' 'BEAT-ONE-(\d+)'
+    $pre2 = & $beatNow $preSuspend 'beat-two' 'BEAT-TWO-(\d+)'
     $stampBefore = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -MemberDefinition '[DllImport("powrprof.dll", SetLastError = true)] public static extern bool SetSuspendState(bool hibernate, bool force, bool disableWakeEvent);' -Name Power -Namespace HudTest -ErrorAction SilentlyContinue
@@ -2888,10 +3277,12 @@ function Suite-SleepResume {
     $inside = { param($x) $cx = [int](($x.L + $x.R) / 2); $cy = [int](($x.T + $x.B) / 2); @($mons | Where-Object { $cx -ge $_.L -and $cx -lt $_.R -and $cy -ge $_.T -and $cy -lt $_.B }).Count -gt 0 }
     Check 'sleepresume' 'HUDshell is still running after the resume' (-not $p.HasExited)
     Check 'sleepresume' 'both windows are still open and on a screen' ($w -and $w.N -eq 2 -and @($w.Wins | Where-Object { -not (& $inside $_) }).Count -eq 0) $(if ($w) { ($w.Wins | ForEach-Object { "w$($_.Serial)@$($_.L),$($_.T)" }) -join ' ' } else { 'no state' })
-    $lastAfter = [regex]::Matches((@(Get-LastDump $after 'beat-one') -join "`n"), 'BEAT-ONE-(\d+)') | ForEach-Object { [int]$_.Groups[1].Value } | Measure-Object -Maximum | Select-Object -ExpandProperty Maximum
-    Check 'sleepresume' 'the shell in window 1 kept running through the sleep: its heartbeat continued after the resume' ($lastAfter -gt $lastBefore + 10) "beat $lastBefore -> $lastAfter"
-    $lastAfter2 = [regex]::Matches((@(Get-LastDump $after 'beat-two') -join "`n"), 'BEAT-TWO-(\d+)') | ForEach-Object { [int]$_.Groups[1].Value } | Measure-Object -Maximum | Select-Object -ExpandProperty Maximum
-    Check 'sleepresume' 'and the shell in window 2 too (its web view still shows new output)' ($lastAfter2 -gt $lastBefore + 10) "beat two: $lastAfter2"
+    # one beat a second: the machine was awake for at least 45 s after the resume, so a shell that is alive has gone well past its value at the suspend; one
+    # that froze at the suspend has not moved at all (the old check compared with a value taken 15 s earlier, which a frozen shell also exceeded)
+    $lastAfter = & $beatNow $after 'beat-one' 'BEAT-ONE-(\d+)'
+    Check 'sleepresume' 'the shell in window 1 kept running through the sleep: its heartbeat continued after the resume' (($null -ne $pre1) -and ($null -ne $lastAfter) -and ($lastAfter -ge $pre1 + 10)) "beat $pre1 at the suspend -> $lastAfter"
+    $lastAfter2 = & $beatNow $after 'beat-two' 'BEAT-TWO-(\d+)'
+    Check 'sleepresume' 'and the shell in window 2 too (its web view still shows new output)' (($null -ne $pre2) -and ($null -ne $lastAfter2) -and ($lastAfter2 -ge $pre2 + 10)) "beat two: $pre2 at the suspend -> $lastAfter2"
     Check 'sleepresume' 'no web view failure or start failure was logged' (@($after | Where-Object { $_ -match 'webview: a process failed|FAILED to start' }).Count -eq 0)
   } finally {
     try { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue } catch { }
@@ -2902,7 +3293,7 @@ function Suite-SleepResume {
 # The whole session, in the order that asks the least of the person. HUDSHELL_HW_SKIP="sleep,unplug,scaling,taskbar,edges" leaves parts out (edges = only the taskbar on the left and top).
 function Suite-Hardware {
   Write-Host "=== hardware: one sitting for taskbar, scaling, monitor unplug and sleep ==="
-  $skip = @(($env:HUDSHELL_HW_SKIP -split ',') | ForEach-Object { $_.Trim().ToLower() } | Where-Object { $_ })
+  $skip = @(($env:HUDSHELL_HW_SKIP -split ',') | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ })
   $mons = @(Get-Monitors)
   $startEdge = Get-TaskbarEdge; $startScale = Get-PrimaryScale
   Write-Host ("monitors: " + (($mons | ForEach-Object { "{0}x{1}@{2}%{3}" -f ($_.R - $_.L), ($_.B - $_.T), [int]($_.Dpi * 100 / 96), $(if ($_.Primary) { ' primary' } else { '' }) }) -join ', '))
@@ -3136,6 +3527,7 @@ function Suite-Soak {
   Check 'soak' 'ran to completion with samples' ($samples.Count -ge 5) "$($samples.Count) samples"
   if ($samples.Count -ge 5) {
     $mid = $samples | Where-Object { $_.T -ge 60 } | Select-Object -First 1
+    if (-not $mid) { $mid = $samples[0]; Warn 'soak' 'the run was shorter than a minute of samples: the growth check compares with the first sample instead of the one at 60 s' }
     $last = $samples[-1]
     Write-Host ("  host private MB: first {0:N1}, last {1:N1}; whole tree MB: at {2}s {3:N0}, last {4:N0}" -f ($samples[0].Host / 1MB), ($last.Host / 1MB), $mid.T, ($mid.Total / 1MB), ($last.Total / 1MB))
     Check 'soak' 'host process stays small (under 40 MB private)' (($samples | Measure-Object Host -Maximum).Maximum -lt 40MB)
@@ -3148,8 +3540,19 @@ function Suite-Soak {
 function Suite-Real {
   Write-Host "=== real prompts in the sandbox (Claude Code and Codex; sends real prompts) ==="
   if (-not $Sandbox) { Warn 'real' 'skipped: pass -Sandbox <trusted folder>'; return }
+  # The scenario answers trust and permission dialogs with "yes" and lets the programs create and run files, in the folder it changes to. So that folder must be a
+  # real, dedicated folder: it has to exist, and it must not be a drive root, your profile folder or this repository.
+  $sbFull = $null
+  if (Test-Path -LiteralPath $Sandbox -PathType Container) { $sbFull = (Resolve-Path -LiteralPath $Sandbox).ProviderPath.TrimEnd('\') }
+  if (-not $sbFull) { Check 'real' '-Sandbox is an existing folder' $false "'$Sandbox' does not exist or is not a folder: no prompt was sent"; return }
+  $sbBad = ([IO.Path]::GetPathRoot($sbFull).TrimEnd('\') -eq $sbFull) -or ($sbFull -ieq $env:USERPROFILE.TrimEnd('\')) -or ($sbFull -ieq $root.TrimEnd('\'))
+  if ($sbBad) { Check 'real' '-Sandbox is a dedicated folder (not a drive root, your profile folder or this repository)' $false "'$sbFull': no prompt was sent"; return }
+  $env:HUDSHELL_SANDBOX = $sbFull
   GTSave
   try { $run = Run-Scenario @('--term', '--autotest', '--real', '--no-grab', '--log-input', '--delay', '3') 600000 } finally { [GT]::RestoreCursor() }
+  # the scenario types "cd" into the folder; the log cannot confirm that it worked, but a screen that never shows the folder's name is a warning sign
+  $leaf = Split-Path $sbFull -Leaf
+  if ($leaf -and -not (@($run | Where-Object { $_ -match [regex]::Escape($leaf) }).Count -gt 0)) { Warn 'real' "the sandbox folder name '$leaf' never appeared in the log: the shell may not have changed into it, so the dialogs it answered may belong to another folder" }
   foreach ($l in $run | Where-Object { $_ -match 'ABORT|abort-unless-prompt' }) { Write-Host "  $(Strip $l)" }
   Check 'real' 'run finished and reached the end' (@($run | Where-Object { $_ -match 'AUTOTEST: finished' }).Count -ge 1)
   Check 'real' 'never aborted because a prompt was missing' (@($run | Where-Object { $_ -cmatch 'ABORT:' }).Count -eq 0)
@@ -3252,8 +3655,8 @@ function Suite-TbMulti {
   $k = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
   $orig = (Get-ItemProperty $k -ErrorAction SilentlyContinue).MMTaskbarEnabled
   $backup = $script:MmTaskbarBackup
-  New-Item -ItemType Directory -Force (Split-Path $backup) | Out-Null
-  [IO.File]::WriteAllText($backup, $(if ($null -eq $orig) { 'absent' } else { [string]$orig }))
+  if (Test-Path -LiteralPath $backup) { Warn 'tbmulti' "an earlier backup is still there ($backup) because it could not be applied: nothing was changed. Put the setting back in Windows' settings, then delete that file."; return }
+  Write-FileAtomic $backup $(if ($null -eq $orig) { 'absent' } else { [string]$orig })
   $each = {
     param($tag)
     $script:CheckTag = " [$tag]"
@@ -3268,6 +3671,7 @@ function Suite-TbMulti {
       }
     } finally { $script:CheckTag = '' }
   }
+  $before = @()
   try {
     & $each 'taskbars as they are'
     $before = @(Get-Monitors | Where-Object { -not $_.Primary } | ForEach-Object { (($_.WR - $_.WL) * ($_.WB - $_.WT)) -lt (($_.R - $_.L) * ($_.B - $_.T)) })
@@ -3311,19 +3715,28 @@ function Preflight {
       $ok = $false
     }
   }
-  # A HUDshell that is not one of the tests' own (not under this repository or the scratch folder) is the person's copy: report it, never kill it.
+  # A process from another run can own the same hotkeys and may be someone's personal copy.
   $other = @(Other-HUDshellProcesses)
   if ($other.Count -gt 0) {
     Write-Host ">>> PREFLIGHT: a HUDshell that is not a test copy is running ($(($other | ForEach-Object { "pid $($_.Id) $($_.Path)" }) -join '; ')). It holds the hotkeys and would be in the way: quit it, then start the run again."
     $ok = $false
   }
-  $old = @(Test-HUDshellProcesses)
-  if ($old.Count -gt 0) { Write-Host "preflight: $($old.Count) leftover test HUDshell process(es) stopped"; Stop-HUDshell }
   Write-Host ("preflight: main screen {0}x{1}, scaling {2}%, taskbar {3}; {4}" -f ($m.R - $m.L), ($m.B - $m.T), (Get-PrimaryScale), (Get-TaskbarEdge), $(if ($ok) { 'nothing in the way' } else { 'STOPPED' }))
   return $ok
 }
-if (@($want | Where-Object { $manualSuites -notcontains $_ -and $_ -ne 'static' }).Count -gt 0) { if (-not (Preflight)) { Write-Host 'The run did not start (preflight).'; exit 3 } }
-if (@($want | Where-Object { $_ -ne 'static' }).Count -gt 0) { Restore-LeftoverSettings }
+# What an earlier, interrupted run left behind (your settings, the scaling, the taskbar, ...) is put back FIRST: a run that the preflight then refuses to start
+# must not leave it for later. The `static` suite touches nothing, so a run of only that skips this.
+if ($hasDesktopSuites) { Restore-LeftoverSettings }
+# Exit code 200 = the preflight stopped the run before anything was tested (the normal exit code is the number of failed checks, at most 199, so the two never mix).
+if (@($want | Where-Object { $manualSuites -notcontains $_ -and $_ -ne 'static' }).Count -gt 0) { if (-not (Preflight)) { Write-Host 'The run did not start (preflight).'; exit 200 } }
+
+if ($hasDesktopSuites) {
+  New-Item -ItemType Directory -Path $scratch -ErrorAction Stop | Out-Null
+  $env:HUDSHELL_TEST_DIR = $scratch
+  if ($Sandbox) { $env:HUDSHELL_SANDBOX = $Sandbox } else { $env:HUDSHELL_SANDBOX = $scratch }
+  # The app appends to the log. Start desktop runs with a fresh log and keep the previous one locally.
+  try { if (Test-Path -LiteralPath $log) { Move-Item -LiteralPath $log -Destination "$log.old" -Force -ErrorAction Stop } } catch { Write-Host "note: could not set the old test log aside: $_" }
+}
 
 try {
 foreach ($s in $want) {
@@ -3401,8 +3814,11 @@ foreach ($s in $want) {
 }
 } finally {
   # also after Ctrl+C: no test HUDshell or neutral window is left running
-  Stop-HUDshell
-  Stop-Neutral
+  if ($hasDesktopSuites) {
+    $script:NeutralOn = $false
+    Stop-HUDshell
+    Stop-Neutral
+  }
 }
 Write-Host ''
 Write-Host '================ RESULTS ================'
@@ -3412,10 +3828,10 @@ $fail = @($script:R | Where-Object Status -eq 'FAIL').Count
 $warn = @($script:R | Where-Object Status -eq 'WARN').Count
 Write-Host "PASS $pass   FAIL $fail   WARN $warn"
 if ($pass + $fail -eq 0) { Write-Host 'No check ran at all: that is a failure.'; $fail = 1 }
-# The scratch folder holds the backup of the person's config.json while the config suites run: keep it if a check that
-# restores or compares the config failed, or if the config is not back as it was.
-$keep = @($script:R | Where-Object { $_.Status -eq 'FAIL' -and $_.Suite -in 'release', 'config' }).Count -gt 0
-if ($script:hadCfg -and (Test-Path -LiteralPath $cfgPath) -and $script:cfgHash -and ((Get-FileHash -LiteralPath $cfgPath).Hash -ne $script:cfgHash)) { $keep = $true }
-if ($keep) { Write-Host "Kept $scratch : it holds the backup of your config.json ($($script:cfgBak))" }
-else { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue }
-exit $fail
+# The backups of your settings live in the archive folder (not in the scratch folder) and are deleted only after the settings were verified to be back: say so when one is still there.
+if ((Test-Path -LiteralPath $script:CfgBackupMarker) -or (Test-Path -LiteralPath $script:CfgBackupFile) -or (Test-Path -LiteralPath $script:ProdLogBackup) -or (Test-Path -LiteralPath $script:ScaleBackup) -or (Test-Path -LiteralPath $script:TaskbarBackup) -or (Test-Path -LiteralPath $script:MmTaskbarBackup) -or (Test-Path -LiteralPath $script:ImeState)) {
+  Write-Host ">>> A backup of your settings is still in $archive : something was not put back. It is applied again at the next start of this script."
+}
+if ($hasDesktopSuites) { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue }
+# at most 199: 200 is the preflight code
+exit ([Math]::Min($fail, 199))

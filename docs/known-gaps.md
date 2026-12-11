@@ -51,6 +51,41 @@ Everything here is either untested or not implemented. Verified behaviour is in 
 - Installer, code signing, app icon and version resource, AppUserModelID (the notification header reads "hudshell.exe").
 - WebGL renderer (DOM renderer only), ligatures, bundled fonts, bundled ConPTY (`conpty.dll`/OpenConsole).
 
+## Second review round (2026-11-26, later): changes not yet run with input suites
+
+Read-only audits of `unsafe` code, the WebView2 and Windows crates, privacy and locking, the test runner, the docs, CI and the binary
+led to these changes. Built and checked: clippy (plain and harness), 104 unit and property tests, `static` (20 checks, three new: exploit
+mitigations, System32-only DLL loading, no C runtime DLL) and the 20 suites without real input (247 pass after one test-step fix; see
+test-results). **Not yet run with the input suites**, and the reworked test runner's crash-recovery paths have not been exercised.
+
+- The exe: C runtime linked in (no `VCRUNTIME140.dll` to be missing or planted), Control Flow Guard, CET compatibility, imports from
+  System32 only (`/DEPENDENTLOADFLAG`), later DLL loads from System32 only (`SetDefaultDllDirectories`), a manifest (as invoker, Windows
+  10/11, per-monitor DPI v2, long paths) and a version resource (Explorer shows HUDshell 0.1.0).
+- Licence notices of the embedded xterm.js packages and the 18 linked Rust crates, built from their own licence files and compiled in
+  (tray: "Third-party licences..."). The WebView2 loader's own SDK licence is referred to, not copied: to check by hand.
+- Diagnostics: a panic writes its message and source line to the log; the log starts with the version, Windows build and WebView2
+  version; the user folder is written as `%USERPROFILE%` in the log; an "ended unexpectedly" notice after a crash; a WebView2 update
+  while running is announced; pending notices are shown every 1.5 s.
+- Timing uses a monotonic clock (rate limits, idle dimming, close confirmation, moves); only log timestamps use the wall clock.
+- WebView2 start-up: a quit asked for during it is no longer lost; a window closed during it does not keep a controller; a recovery
+  after a browser failure closes the old controller and runs once per window at a time; completion callbacks can no longer abort the
+  process; output waits until a window's page is listening (it was lost before and counted against that window's limit).
+- A forged window message with a null pointer no longer crashes HUDshell; an old "shell ended" message no longer marks a restarted
+  shell as ended; a shell that cannot be resumed is reported instead of hanging; the clipboard is opened with HUDshell's window as owner.
+- A page can send keys only to the shells of its own window.
+- Config reload: the tab-program timer and the other window-level settings go to every window; the file check also compares its length.
+- `layout::set_own` keeps the per-pane lists parallel to the panes when called late (found by the new property tests: an out-of-bounds
+  index; not reachable from the app today, where it is called before the first layout).
+- Test builds only: the 100 ms foreground note during a drag (it named other programs' window classes) no longer runs in release builds.
+- CI: a pull request's newer push cancels its older run, but runs on `main` always finish; `cargo-audit` is pinned; Dependabot opens at most
+  one grouped update a month per ecosystem.
+- **Correction:** the previous round's notes said the release build used `npm ci` and `cargo --locked` and that `Cargo.toml` set
+  `rust-version`. Those edits had not been applied (a command before them failed). They are applied in this round.
+
+Left as they are: OSC 52 and copied text go into Windows clipboard history and cloud sync like any copy (an opt-out would surprise
+people who rely on it); the log file is opened per line (cheap at the volumes seen); the large `main.rs` (a split into modules is
+proposed in the local architecture review, not done).
+
 ## Robustness changes of 2026-11-26 that no input suite has exercised yet
 
 A whole-application code review on 2026-11-26 led to the changes below. They compile, clippy is clean (plain and harness), the unit tests
@@ -111,3 +146,9 @@ per-window values until HUDshell quits.
   builds were made with; the clippy and rustfmt components are listed.
 - GitHub private vulnerability reporting (linked from the issue template and CONTRIBUTING) has been enabled in the
   repository settings by the owner; the report flow itself has not been exercised.
+
+## Changes of 2026-12-06: not yet run on the desktop
+
+Fixes to log path masking, settings parsing and saving, saved-session validation, terminal input limits, shell moves between
+windows, renderer reload and the test runner. Checked on 2026-12-10: 113 unit and property tests and `static` (20 checks).
+No desktop suite has been run since these changes.

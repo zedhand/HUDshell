@@ -1,0 +1,25 @@
+# Version updates for the three kinds of dependencies, grouped so each kind opens at most one pull request a month.
+# CI checks each one; nothing is merged without review.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ['*']
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      crates:
+        patterns: ['*']
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      web:
+        patterns: ['*']

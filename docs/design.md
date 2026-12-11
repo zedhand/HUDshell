@@ -4,11 +4,19 @@
 
 ```
 hudshell.exe (Rust, raw Win32)
- ├─ main window: topmost, tool window, layered, frameless; owns hotkeys, tray icon, config, focus rules
- ├─ pty.rs      ConPTY host: CreatePseudoConsole + Job Object (kill on close), reader/writer/exit threads
+ ├─ main.rs     windows (up to 4): topmost, tool window, layered, frameless; hotkeys, tray icon, focus rules, moves, settings panel
+ ├─ perwin.rs   per-window values (`PerWin<T>`) and the current-window guard
+ ├─ pty.rs      ConPTY host: CreatePseudoConsole + Job Object (kill on close), reader/writer/resizer/exit threads
  ├─ wv.rs       WebView2 host (windowed hosting) + message bridge to the page; serves the UI from memory
  ├─ assets.rs   web/dist/* compiled into the exe (include_bytes!), served as https://hudshell.local/*
- ├─ config.rs   %APPDATA%\HUDshell\config.json: load, validate, atomic save
+ ├─ config.rs   %APPDATA%\HUDshell\config.json: load (lenient), validate, durable save
+ ├─ shells.rs   the tab list of a window (ids, names, order, close confirmation)
+ ├─ layout.rs   split-pane presets, panes, focus, per-pane lists
+ ├─ session.rs  session.json: the open shells, layout and windows, saved and restored
+ ├─ place.rs    placement math: corners, sizes, snapping, rescue after a display change
+ ├─ gamepos.rs  per-program window places and the exclusive-fullscreen list
+ ├─ progs.rs    which program runs below a shell (tab labels)
+ ├─ proptests.rs property tests (random inputs) for the pure modules, tests only
  └─ harness.rs  test harness, compiled only with `--features harness`
 web/ (xterm.js 6.0.0 + app.js): renders the terminal, answers terminal queries, sends keystrokes back
 ```
@@ -118,7 +126,7 @@ Key decisions and why:
   side by side -> stacked -> single) showing the focused pane and the ones after it, and goes back when the window grows.
 - Zoom shows the focused pane alone at full size; moving the pane focus while zoomed shows the next pane zoomed.
 - Equal splits by default. `split` sets uneven ones; `pane_dividers` adds draggable dividers (mouse only, so not while click-through).
-- The layout is not restored at start unless `remember_layout` is on, and then only the preset and split (session restore is later).
+- The layout is not restored at start unless `remember_layout` is on, and then only the preset and split (`restore_session = "shells"` restores the shells, the layout and the windows).
 
 ## Text size
 

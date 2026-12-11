@@ -4,6 +4,38 @@ Machine: Windows 11 build 26300, WebView2 Runtime 157.x, Rust 1.99 (MSVC), Power
 Codex CLI 0.170.0, three displays (all at 100% scaling on 2026-11-26). Latest full regression: 2026-11-26 with `scripts/test-all.ps1` (506 pass, 3 fail, 6 warnings; the three fails are fixed, see the next section).
 "Tested" means observed in a log, a cell-text dump or a screenshot; anything not listed is in [known-gaps.md](known-gaps.md).
 
+## Static regression and dependency checks (2026-12-06)
+
+On Rust 1.100.0 MSVC and portable PowerShell 7.6.10, `cargo test --locked` passed **104 tests**. Clippy passed for all targets in the normal and harness builds. The harness build and locked, path-remapped release Cargo build succeeded with the existing generated assets. `-Suite static` passed **20 checks, 0 failures, 0 warnings**. Both desktop test logs retained their names, lengths and modification times. The npm production audit reported zero vulnerabilities. `cargo audit --no-fetch` returned no findings against its cached advisory database and warned that it could not lock the local crates.io index. The clean npm install and asset-generation path, desktop suites and updated GitHub workflow were outside this run.
+
+Follow-up on the same day used a clean temporary source snapshot. The release script completed the locked npm install from cache, regenerated web assets and notices, and built the release executable. The harness build and static suite then passed (**20 checks, 0 failures, 0 warnings**). An injected npm failure stopped the release before asset generation and Cargo. A mocked desktop preflight refusal returned 200, preserved the log and left no scratch directory.
+
+After fixing profile-path masking in log messages with Unicode case changes, the normal suite passed **105 tests** and Clippy passed in both feature configurations. The optimized property-test module passed all 16 tests with `PROPTEST_CASES=20000`, including the two deterministic masking tests. The rebuilt release and harness passed the static suite again (**20 checks, 0 failures, 0 warnings**). Four mocked scenario cases verified successful output, missing log output, nonzero exit and timeout reporting.
+
+Later checks covered configuration decoding and reload stamps, cancelled replacement cleanup, inconsistent saved sessions, and PTY redraw dimension bounds without a pseudoconsole. The unit and property suite reached **108 passing tests**, and both Clippy runs passed. Windows argument parsing round-tripped eight cases from a mocked launcher. Live configuration reload, session restore and renderer recovery were outside this run.
+
+The terminal lifecycle pass added non-interactive coverage for the shared input queue budget, stale shell-move requests, invalid bridge session IDs and absent PTYs. The normal suite passed **113 tests** and the harness-feature suite passed **111**. The checks did not open a WebView or run live shell moves.
+
+## Second review round (2026-11-26, later)
+
+Release and harness rebuilt; `cargo clippy --locked -D warnings` clean on both; `cargo test`: **104 pass, 0 fail** (89 unit tests and 15 new
+property tests: settings text and bytes, round trips of random settings, hotkeys, sessions, random layout operations, placement at screen
+scale, docking inside the work area, the tab list, program places, the exclusive list, environment expansion, the log's user-folder mask;
+also run once with 20,000 cases each in a release build: pass). The property tests found one real out-of-bounds index in
+`layout::set_own` (fixed; not reachable from the app). `-Suite static,reload`: **29 pass, 0 fail** (static now 20 checks: ASLR, DEP and
+CFG present, DependentLoadFlags 0x800, no C runtime DLL; `reload` started the harness build with the new manifest and DLL rules).
+Windows reads the version resource (product HUDshell, file version 0.1.0.0).
+Then the test runner was reworked after its own audit (backups that survive a crash for the config, log, scaling, languages and
+the test Run value; checks that could not fail made real; no typing or clicking unless HUDshell holds the keyboard and is under the point;
+only processes the runner started are stopped) and the **20 suites that use no real input** were run with it: `static`, `shells`,
+`sessions`, `layout`, `text`, `scrollback`, `ghost`, `attention`, `place`, `reload`, `restore`, `recover`, `windows`, `winmove`,
+`winrestore`, `wvbounds`, `altmove`, `tabsedit`, `gamepos`, `exclguard`: **241 pass, 6 fail, 1 warning**. The 6 fails were all in
+`sessions`: its test step opened a session that was not in the window's tab list, which the new rule (a page may start and type into
+only its own window's shells) refused. The app itself always lists a shell first; the test step now does too. `sessions` again: **12 pass,
+0 fail**. The warning: no monitor at another scaling (all at 100%). **Not run:** the suites with real input (`config`, `release`, `ui`,
+`clipboard`, `policy`, `hideshow`, `clickfocus`, `input`, `snap`, `windowsnap`, `kbd` and the rest), so the release build has not been
+started for real and the runner's reworked config, release, IME, scaling and taskbar paths have not run; CI has not run these changes.
+
 ## Whole-application review fixes (2026-11-26, not yet run with the desktop suites)
 
 After the review changes (see known-gaps.md, "Robustness changes of 2026-11-26"): `scripts/build-release.ps1` (now `npm ci

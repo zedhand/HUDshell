@@ -117,8 +117,27 @@ impl Session {
         if s.slots.iter().any(|&i| i < -1 || i >= n) {
             return false;
         }
-        if !s.groups.is_empty() && (s.groups.len() != s.slots.len() || s.groups.iter().flatten().any(|&i| i >= s.shells.len())) {
-            return false;
+        let mut visible = [false; MAX_SHELLS];
+        for &i in s.slots.iter().filter(|&&i| i >= 0) {
+            if std::mem::replace(&mut visible[i as usize], true) {
+                return false;
+            }
+        }
+        if !s.groups.is_empty() {
+            if s.groups.len() != s.slots.len() {
+                return false;
+            }
+            let mut assigned = [false; MAX_SHELLS];
+            for (group, &slot) in s.groups.iter().zip(&s.slots) {
+                if slot >= 0 && !group.contains(&(slot as usize)) {
+                    return false;
+                }
+                for &i in group {
+                    if i >= s.shells.len() || std::mem::replace(&mut assigned[i], true) {
+                        return false;
+                    }
+                }
+            }
         }
         if s.rect.is_some_and(|r| r[2] < 50 || r[3] < 50) {
             return false;
@@ -131,7 +150,7 @@ impl Session {
 
     /// `ids[i]` is the id of the shell now running for saved shell `i`.
     pub fn resolve(&self, ids: &[u32]) -> Option<Resolved> {
-        if ids.len() != self.shells.len() {
+        if ids.len() != self.shells.len() || !self.consistent() {
             return None;
         }
         let preset = Preset::parse(&self.layout)?;
@@ -248,5 +267,21 @@ mod tests {
         assert!(Session::parse(&ok.replace("\"version\":1", "\"version\":2")).is_none(), "a version this build does not know");
         let ten: Vec<String> = (0..10).map(|i| format!("\"p{i}\"")).collect();
         assert!(Session::parse(&format!(r#"{{"version":1,"shells":[{}],"layout":"single","slots":[0]}}"#, ten.join(","))).is_none(), "more shells than a window holds");
+    }
+
+    #[test]
+    fn a_saved_shell_cannot_belong_to_two_panes() {
+        let text = r#"{"shells":["a","b"],"layout":"side-by-side","slots":[0,1],"groups":[[0],[1]]}"#;
+        let session = Session::parse(text).unwrap();
+        assert!(session.resolve(&[4, 5]).is_some());
+
+        let mut bad = session.clone();
+        bad.slots = vec![0, 0];
+        assert!(Session::parse(&serde_json::to_string(&bad).unwrap()).is_none());
+        bad.slots = session.slots.clone();
+        bad.groups = vec![vec![0], vec![0, 1]];
+        assert!(bad.resolve(&[4, 5]).is_none());
+        bad.groups = vec![vec![1], vec![0]];
+        assert!(bad.resolve(&[4, 5]).is_none());
     }
 }

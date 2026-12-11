@@ -13,7 +13,8 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # a newer push to a pull request replaces its older run; every run on main finishes (each commit there gets a result)
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-and-test:
@@ -21,17 +22,17 @@ jobs:
     timeout-minutes: 30
     steps:
       # Actions are pinned to full commit hashes (a tag can be moved); the comment names the tag.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
           cache: npm
 
       # rust-toolchain.toml pins the MSVC toolchain and its components; rustup installs it on first use.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       # Release exe: installs the web assets exactly as locked, embeds them, strips build-machine paths.
       - name: Build release
@@ -44,9 +45,10 @@ jobs:
 
       # Lints: every warning is an error, for the normal build and for the harness build (test code included).
       - name: Clippy
-        run: |
-          cargo clippy --locked --all-targets -- -D warnings
-          cargo clippy --locked --all-targets --features harness -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Clippy (harness)
+        run: cargo clippy --locked --all-targets --features harness -- -D warnings
 
       # Unit tests and release-binary checks. The desktop suites need a real interactive
       # session (hotkeys, mouse, clipboard, WebView2 window) and are run locally.
@@ -58,11 +60,11 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
 
@@ -70,8 +72,8 @@ jobs:
       - name: npm audit
         run: npm audit --omit=dev
 
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked --version 0.23.0
+
       - name: cargo audit
-        shell: pwsh
-        run: |
-          cargo install cargo-audit --locked
-          cargo audit
+        run: cargo audit

@@ -11,7 +11,10 @@ $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $home_ '.
 $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $home_ '.rustup' }
 # When several prefixes match, the last one given wins, so the broad one goes first.
 # CARGO_ENCODED_RUSTFLAGS separates flags with 0x1f, so a path with a space stays one argument.
+# The first two repeat .cargo/config.toml (this variable replaces it): static C runtime, Control Flow Guard.
 $flags = @(
+  "-Ctarget-feature=+crt-static",
+  "-Ccontrol-flow-guard",
   "--remap-path-prefix=$home_=/home",
   "--remap-path-prefix=$cargoHome=/cargo",
   "--remap-path-prefix=$rustupHome=/rustup",
@@ -20,10 +23,12 @@ $flags = @(
 $oldEncoded = $env:CARGO_ENCODED_RUSTFLAGS
 Push-Location $root
 try {
-  npm install --no-audit --no-fund
-  npm run build
+  # exactly what package-lock.json lists (a lock that disagrees with package.json is an error), with no install scripts run
+  npm.cmd ci --ignore-scripts --no-audit --no-fund
+  npm.cmd run build
   $env:CARGO_ENCODED_RUSTFLAGS = $flags
-  cargo build --release
+  # exactly the crates in Cargo.lock
+  cargo build --release --locked
   Write-Host "Built target\release\hudshell.exe"
 } finally {
   # leave the caller's session as it was: same folder, same flags

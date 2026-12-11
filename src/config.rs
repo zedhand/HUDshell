@@ -570,20 +570,34 @@ static SAVE_BLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 const MAX_BAD_COPIES: u32 = 10;
 
 pub fn stamp_of(p: &std::path::Path) -> Option<Stamp> {
-    let m = std::fs::metadata(p).ok()?;
-    Some((m.modified().ok()?, m.len()))
+    stamp_if_present(p).ok().flatten()
+}
+
+fn stamp_if_present(p: &std::path::Path) -> std::io::Result<Option<Stamp>> {
+    match std::fs::metadata(p) {
+        Ok(m) => Ok(Some((m.modified()?, m.len()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 fn set_known(s: Option<Stamp>) {
     *KNOWN.lock().unwrap_or_else(|p| p.into_inner()) = s;
 }
 
+pub fn known_stamp() -> Option<Stamp> {
+    *KNOWN.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// Settings text from the file's bytes: UTF-8 (with or without a byte-order mark) or UTF-16 with a byte-order mark
 /// (what Windows PowerShell 5.1's `>` and `Out-File` write).
 pub fn decode_text(bytes: &[u8]) -> Result<String, String> {
     let utf16 = |b: &[u8], le: bool| {
-        let units: Vec<u16> =
-            b.as_chunks::<2>().0.iter().map(|c| if le { u16::from_le_bytes(*c) } else { u16::from_be_bytes(*c) }).collect();
+        let (chunks, remainder) = b.as_chunks::<2>();
+        if !remainder.is_empty() {
+            return Err("it is not valid UTF-16 text".to_string());
+        }
+        let units: Vec<u16> = chunks.iter().map(|c| if le { u16::from_le_bytes(*c) } else { u16::from_be_bytes(*c) }).collect();
         String::from_utf16(&units).map_err(|_| "it is not valid UTF-16 text".to_string())
     };
     match bytes {
@@ -599,6 +613,9 @@ pub fn decode_text(bytes: &[u8]) -> Result<String, String> {
 /// A file that is not a JSON object at all is an error.
 pub fn parse_lenient(text: &str) -> Result<(Config, Vec<String>), String> {
     let text = text.trim_start_matches('\u{feff}');
+    if !text.trim_start().starts_with('{') {
+        return Err("it is not a JSON object".into());
+    }
     if let Ok(cfg) = serde_json::from_str::<Config>(text) {
         return Ok((cfg, Vec::new()));
     }
@@ -611,6 +628,11 @@ pub fn parse_lenient(text: &str) -> Result<(Config, Vec<String>), String> {
     };
     let mut dropped = Vec::new();
     for (k, v) in given {
+        // Match the normal deserializer's treatment of unknown keys without copying them
+        // into every trial document when a known setting is invalid.
+        if !merged.contains_key(&k) {
+            continue;
+        }
         let mut trial = merged.clone();
         trial.insert(k.clone(), v.clone());
         if serde_json::from_value::<Config>(serde_json::Value::Object(trial)).is_ok() {
@@ -665,7 +687,7 @@ pub fn load() -> Config {
             } else {
                 // Keep a copy of the file as written before HUDshell ever saves over the dropped values.
                 let bad = bad_copy_path(&p);
-                if std::fs::copy(&p, &bad).is_ok() {
+                if std::fs::write(&bad, &bytes).is_ok() {
                     set_known(stamp);
                     crate::notice(&format!(
                         "These settings were not valid and their defaults are in use: {}. Your file was copied to {}",
@@ -683,6 +705,10 @@ pub fn load() -> Config {
             cfg
         }
         Err(e) => {
+            if stamp.is_none() || stamp != stamp_of(&p) {
+                crate::notice("Your settings file changed while HUDshell was reading it. Defaults are in use until the file can be reloaded.");
+                return Config::default();
+            }
             let bad = bad_copy_path(&p);
             match std::fs::rename(&p, &bad) {
                 Ok(()) => {
@@ -719,16 +745,22 @@ pub fn try_parse(text: &str) -> Result<Config, String> {
 
 /// Read the settings file for a reload: unlike `load`, a bad file is left alone (the settings in use stay in use, and
 /// HUDshell does not write the file until it is valid again).
-pub fn try_load() -> Result<Config, String> {
+pub fn try_load() -> Result<(Config, Stamp), String> {
     let p = path();
-    let stamp = stamp_of(&p);
-    let bytes = std::fs::read(&p).map_err(|e| format!("cannot read it: {e}"))?;
+    let (cfg, stamp) = read_reload_snapshot(&p)?;
+    set_known(Some(stamp));
+    Ok((cfg, stamp))
+}
+
+fn read_reload_snapshot(p: &std::path::Path) -> Result<(Config, Stamp), String> {
+    let stamp = stamp_of(p).ok_or("cannot read its file timestamp or length")?;
+    let bytes = std::fs::read(p).map_err(|e| format!("cannot read it: {e}"))?;
     let cfg = try_parse(&decode_text(&bytes)?)?;
     // only a file that was read in full and is valid becomes the version `save` may replace
-    if stamp == stamp_of(&p) {
-        set_known(stamp);
+    if Some(stamp) != stamp_of(p) {
+        return Err("the file changed while it was being read".into());
     }
-    Ok(cfg)
+    Ok((cfg, stamp))
 }
 
 /// Top-level settings whose values differ between `a` and `b`, sorted. The window position is ignored: HUDshell writes it itself.
@@ -754,6 +786,10 @@ pub fn changed_keys(a: &Config, b: &Config) -> Vec<String> {
 /// Write `text` to `p` so that a crash or power loss leaves either the old file or the new one, never an empty or half
 /// one: a temp file is written and flushed to the disk, then renamed over `p`. The temp file is removed on failure.
 pub fn write_durable(p: &std::path::Path, text: &str) -> std::io::Result<()> {
+    write_durable_when(p, text, |_| true).map(|_| ())
+}
+
+fn write_durable_when(p: &std::path::Path, text: &str, may_commit: impl FnOnce(&std::path::Path) -> bool) -> std::io::Result<bool> {
     use std::io::Write;
     if let Some(dir) = p.parent() {
         std::fs::create_dir_all(dir)?;
@@ -766,9 +802,13 @@ pub fn write_durable(p: &std::path::Path, text: &str) -> std::io::Result<()> {
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
         drop(f);
-        std::fs::rename(&tmp, p)
+        if !may_commit(&tmp) {
+            return Ok(false);
+        }
+        std::fs::rename(&tmp, p)?;
+        Ok(true)
     })();
-    if res.is_err() {
+    if !matches!(res, Ok(true)) {
         let _ = std::fs::remove_file(&tmp);
     }
     res
@@ -796,13 +836,20 @@ pub fn save(cfg: &Config) {
         }
     };
     let mut known = KNOWN.lock().unwrap_or_else(|p| p.into_inner());
-    if !may_replace(*known, stamp_of(&p)) {
+    if !stamp_if_present(&p).is_ok_and(|on_disk| may_replace(*known, on_disk)) {
         // Changed by hand since HUDshell read it (the reload picks it up), or invalid and being fixed: leave it alone.
-        log("config: not saved (the file changed on disk and has not been reloaded yet)");
+        log("config: not saved (the file changed on disk or its version could not be verified)");
         return;
     }
-    match write_durable(&p, &text) {
-        Ok(()) => *known = stamp_of(&p),
+    // Record the file HUDshell prepared. Reading the destination after renaming could instead
+    // acknowledge an editor's replacement that arrived immediately after the rename.
+    let mut written = None;
+    match write_durable_when(&p, &text, |tmp| {
+        written = stamp_of(tmp);
+        stamp_if_present(&p).is_ok_and(|on_disk| may_replace(*known, on_disk))
+    }) {
+        Ok(true) => *known = written,
+        Ok(false) => log("config: not saved (the file changed or its version could not be verified before replacement)"),
         Err(e) => log(&format!("config: could not save ({e}); continuing with in-memory settings")),
     }
 }
@@ -1166,6 +1213,11 @@ mod tests {
         be.extend(json.encode_utf16().flat_map(|u| u.to_be_bytes()));
         let mut u8bom = vec![0xEF, 0xBB, 0xBF];
         u8bom.extend(json.as_bytes());
+        for bytes in [&le, &be] {
+            let mut truncated = bytes.clone();
+            truncated.push(0x20);
+            assert!(decode_text(&truncated).is_err(), "a trailing half-code-unit must be rejected");
+        }
         for b in [le, be, u8bom, json.as_bytes().to_vec()] {
             assert_eq!(decode_text(&b).unwrap(), json);
         }
@@ -1174,13 +1226,14 @@ mod tests {
 
     #[test]
     fn one_wrong_value_costs_only_that_value() {
-        let (cfg, dropped) = parse_lenient(r#"{"opacity": 85.5, "font_size": 18, "window": {"x": 1}, "theme": "amber"}"#).unwrap();
+        let (cfg, dropped) = parse_lenient(r#"{"opacity": 85.5, "font_size": 18, "window": {"x": 1}, "theme": "amber", "extra": [1, 2, 3]}"#).unwrap();
         assert_eq!(dropped, vec!["opacity".to_string(), "window".to_string()]);
         assert_eq!(cfg.font_size, 18);
         assert_eq!(cfg.theme, "amber");
         assert_eq!(cfg.opacity, Config::default().opacity);
         assert!(cfg.window.is_none());
         assert!(parse_lenient("{not json").is_err());
+        assert!(parse_lenient("[]").is_err(), "an empty array is not a settings object");
         assert!(parse_lenient("[1, 2]").is_err());
         assert!(try_parse(r#"{"opacity": 85.5}"#).is_err(), "a reload refuses a file with a wrong value");
         assert!(try_parse(r#"{"opacity": 85}"#).is_ok());
@@ -1203,11 +1256,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let p = dir.join("config.json");
         write_durable(&p, "one").unwrap();
-        write_durable(&p, "two").unwrap();
+        let mut prepared = None;
+        assert!(write_durable_when(&p, "two", |tmp| {
+            prepared = stamp_of(tmp);
+            true
+        }).unwrap());
+        assert!(prepared.is_some());
+        assert_eq!(prepared, stamp_of(&p));
+        assert!(!write_durable_when(&p, "discarded", |_| false).unwrap());
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "two");
         let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(names.len(), 1, "no temp file left: {names:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_returns_the_stamp_of_the_settings_it_read() {
+        let path = std::env::temp_dir().join(format!("hudshell-reloadtest-{}.json", std::process::id()));
+        write_durable(&path, r#"{"opacity": 80}"#).unwrap();
+        let (first, first_stamp) = read_reload_snapshot(&path).unwrap();
+        assert_eq!(Some(first_stamp), stamp_of(&path));
+        write_durable(&path, r#"{"opacity": 75, "font_size": 20}"#).unwrap();
+        let (second, second_stamp) = read_reload_snapshot(&path).unwrap();
+        assert_eq!(Some(second_stamp), stamp_of(&path));
+        assert_ne!(first_stamp, second_stamp);
+        assert_eq!((first.opacity, second.opacity), (80, 75));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

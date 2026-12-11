@@ -116,8 +116,12 @@ impl Layout {
         self.zoom = false;
     }
 
-    /// Choose shared (false) or per-pane (true) shell lists. Set once, before any change.
+    /// Choose shared (false) or per-pane (true) shell lists. Meant to be set once, before any change; set later, the per-pane lists are
+    /// made again from what each pane shows, so they always stay parallel to the panes (a mismatch would index past the lists).
     pub fn set_own(&mut self, own: bool) {
+        if own != self.own {
+            self.groups = self.slots.iter().map(|&s| if s != 0 { vec![s] } else { Vec::new() }).collect();
+        }
         self.own = own;
     }
 

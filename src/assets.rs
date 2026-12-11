@@ -28,6 +28,8 @@ pub static ASSETS: &[Asset] = &[
     asset!("/addon-serialize.js", "text/javascript; charset=utf-8", "addon-serialize.js"),
     asset!("/addon-unicode11.js", "text/javascript; charset=utf-8", "addon-unicode11.js"),
     asset!("/addon-unicode-graphemes.js", "text/javascript; charset=utf-8", "addon-unicode-graphemes.js"),
+    // the licence notices of the embedded third-party code (built from the packages' own files by scripts/copy-assets.mjs)
+    asset!("/notices.txt", "text/plain; charset=utf-8", "notices.txt"),
 ];
 
 pub fn find(path: &str) -> Option<&'static Asset> {

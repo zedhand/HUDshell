@@ -18,7 +18,7 @@ use webview2_com::{
     take_pwstr, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
     CreateCoreWebView2ControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler,
-    FocusChangedEventHandler, NavigationStartingEventHandler, NewWindowRequestedEventHandler,
+    FocusChangedEventHandler, NavigationStartingEventHandler, NewBrowserVersionAvailableEventHandler, NewWindowRequestedEventHandler,
     PermissionRequestedEventHandler, ProcessFailedEventHandler,
     WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
 };
@@ -77,6 +77,8 @@ thread_local! {
     static CONTROLLER: RefCell<HashMap<u32, ICoreWebView2Controller>> = RefCell::new(HashMap::new());
     static WEBVIEW: RefCell<HashMap<u32, ICoreWebView2>> = RefCell::new(HashMap::new());
     static INFLIGHT: RefCell<HashMap<u32, usize>> = RefCell::new(HashMap::new());
+    /// Windows whose page has sent its first message: before that, output posted to it would be lost (and still count as in flight).
+    static PAGE_UP: RefCell<std::collections::HashSet<u32>> = RefCell::new(std::collections::HashSet::new());
 }
 
 fn webview() -> Option<ICoreWebView2> {
@@ -101,7 +103,7 @@ fn set_inflight(n: usize) {
     });
 }
 
-fn windows_build() -> u32 {
+pub fn windows_build() -> u32 {
     let mut vi = OSVERSIONINFOW {
         dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
         ..Default::default()
@@ -123,13 +125,42 @@ pub unsafe fn init(hwnd: HWND, first: pty::SessionId) -> Result<(), String> {
         }),
         Box::new(move |error_code, environment| {
             error_code?;
-            tx.send(environment.ok_or_else(|| windows::core::Error::from(E_POINTER)))
-                .expect("send env");
+            // the waiting side may be gone (start-up given up): never abort the process over that
+            let _ = tx.send(environment.ok_or_else(|| windows::core::Error::from(E_POINTER)));
             Ok(())
         }),
     )
     .map_err(|e| format!("environment: {e:?}"))?;
     let env = rx.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+
+    // which runtime this is (for bug reports), once per run
+    {
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let mut v = PWSTR::null();
+            if unsafe { env.BrowserVersionString(&mut v) }.is_ok() {
+                log(&format!("webview: runtime {}", take_pwstr(v)));
+            }
+        }
+    }
+
+    // The Evergreen WebView2 runtime can update while HUDshell runs; the running copy keeps the old one until it restarts. Say so once.
+    {
+        static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let mut token = Default::default();
+        let _ = unsafe {
+            env.add_NewBrowserVersionAvailable(
+                &NewBrowserVersionAvailableEventHandler::create(Box::new(|_, _| {
+                    if !TOLD.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        log("webview: a newer WebView2 runtime is installed (used after a restart)");
+                        crate::notice("A WebView2 update was installed. Restart HUDshell (Quit from the tray menu, then start it) to use it.");
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )
+        };
+    }
 
     let (tx, rx) = mpsc::channel();
     let env2 = env.clone();
@@ -140,8 +171,7 @@ pub unsafe fn init(hwnd: HWND, first: pty::SessionId) -> Result<(), String> {
         }),
         Box::new(move |error_code, controller| {
             error_code?;
-            tx.send(controller.ok_or_else(|| windows::core::Error::from(E_POINTER)))
-                .expect("send controller");
+            let _ = tx.send(controller.ok_or_else(|| windows::core::Error::from(E_POINTER)));
             Ok(())
         }),
     )
@@ -393,6 +423,11 @@ pub unsafe fn init(hwnd: HWND, first: pty::SessionId) -> Result<(), String> {
         }
     }
 
+    // the window may have been closed while start-up waited (its messages kept running): then this web view belongs to nobody
+    if !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)) }.as_bool() {
+        let _ = unsafe { controller.Close() };
+        return Err("the window was closed while its web view started".into());
+    }
     let me = crate::perwin::current();
     WEBVIEW.with(|w| w.borrow_mut().insert(me, webview));
     CONTROLLER.with(|c| c.borrow_mut().insert(me, controller));
@@ -404,6 +439,7 @@ pub fn forget_current() {
     let me = crate::perwin::current();
     WEBVIEW.with(|w| w.borrow_mut().remove(&me));
     INFLIGHT.with(|i| i.borrow_mut().remove(&me));
+    PAGE_UP.with(|p| p.borrow_mut().remove(&me));
     if let Some(c) = CONTROLLER.with(|c| c.borrow_mut().remove(&me)) {
         let _ = unsafe { c.Close() };
     }
@@ -414,6 +450,10 @@ const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsa
 
 fn handle_term_message(hwnd: isize, m: &str) {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(m) else { return };
+    // the page is listening now: output held back for it goes out
+    if PAGE_UP.with(|p| p.borrow_mut().insert(crate::perwin::current())) {
+        pump_output();
+    }
     match v["t"].as_str() {
         // "ready": a view was created and sized (start its shell). "restart": the user asked for a new
         // shell in a tab whose shell had exited.
@@ -449,7 +489,9 @@ fn handle_term_message(hwnd: isize, m: &str) {
         Some("snap") => {
             // the page's scrollback is bounded by `scrollback` (at most 100,000 lines); refuse anything far beyond that
             let data = v["data"].as_str().unwrap_or("");
-            crate::on_snapshot(session_of(&v), if data.len() <= 64 << 20 { data } else { "" });
+            if let Some(request) = v["request"].as_u64().and_then(|n| u32::try_from(n).ok()) {
+                crate::on_snapshot(session_of(&v), request, if data.len() <= 64 << 20 { data } else { "" });
+            }
         }
         // Shift+click on a tab: move that shell into a window of its own.
         // (posted: a window cannot be created from inside this callback)
@@ -480,11 +522,15 @@ fn handle_term_message(hwnd: isize, m: &str) {
         }
         Some("panefocus") => crate::on_pane_focus(v["i"].as_u64().unwrap_or(99) as usize),
         Some("in") => {
+            let id = session_of(&v);
+            // keys go only to a shell of the window whose page sent them
             if let Some(d) = v["d"].as_str()
                 && d.len() <= 2_000_000
-                    && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(d) {
-                        pty::write_to(session_of(&v), bytes);
-                    }
+                && crate::window_shell_ids().contains(&id)
+                && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(d)
+            {
+                pty::write_to(id, bytes);
+            }
         }
         Some("click") => crate::on_page_click(hwnd),
         Some("nc") => {
@@ -516,10 +562,11 @@ fn handle_term_message(hwnd: isize, m: &str) {
         Some("osc52") => crate::on_osc52(session_of(&v), v["b64"].as_str().unwrap_or("")),
         Some("note") => log(&format!("page: {v}")),
         Some("resize") => {
+            let id = session_of(&v);
             let cols = v["cols"].as_i64().unwrap_or(0);
             let rows = v["rows"].as_i64().unwrap_or(0);
-            if (1..=500).contains(&cols) && (1..=300).contains(&rows) {
-                pty::resize(session_of(&v), cols, rows);
+            if (1..=500).contains(&cols) && (1..=300).contains(&rows) && crate::window_shell_ids().contains(&id) {
+                pty::resize(id, cols, rows);
             }
         }
         Some("ack") => {
@@ -575,17 +622,36 @@ pub unsafe fn on_process_failed(hwnd: HWND, kind: i32) -> bool {
     match kind {
         1..=3 => {
             log("webview: reloading the page after a render process failure");
-            set_inflight(0);
-            if let Some(w) = webview() {
-                let _ = unsafe { w.Reload() };
+            let Some(w) = webview() else { return false };
+            if let Err(e) = unsafe { w.Reload() } {
+                log(&format!("webview: could not reload the page: {e}"));
+                return false;
             }
+            // The old page cannot acknowledge output and the new one has not started listening.
+            PAGE_UP.with(|p| p.borrow_mut().remove(&crate::perwin::current()));
+            set_inflight(0);
             true
         }
         0 => {
-            log("webview: the browser process exited; creating the web view again");
+            // one recovery per window at a time (init waits in a message loop, where a second failure message can arrive); every window
+            // recovers its own web view, since one browser process serves them all
+            thread_local! {
+                static RECOVERING: RefCell<std::collections::HashSet<u32>> = RefCell::new(std::collections::HashSet::new());
+            }
             let me = crate::perwin::current();
-            WEBVIEW.with(|w| w.borrow_mut().remove(&me));
-            CONTROLLER.with(|c| c.borrow_mut().remove(&me));
+            if !RECOVERING.with(|r| r.borrow_mut().insert(me)) {
+                log("webview: the browser process exited again during this window's recovery; that recovery carries on");
+                return true;
+            }
+            struct Done(u32);
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    RECOVERING.with(|r| r.borrow_mut().remove(&self.0));
+                }
+            }
+            let _done = Done(me);
+            log("webview: the browser process exited; creating the web view again");
+            forget_current();
             set_inflight(0); // the old page will never acknowledge what was in flight
             let first = crate::first_shell_of_window();
             match unsafe { init(hwnd, first) } {
@@ -609,6 +675,11 @@ pub unsafe fn on_process_failed(hwnd: HWND, kind: i32) -> bool {
 /// Forward buffered pty output of this window's shells to its page while the in-flight byte budget allows.
 /// Returns how many bytes were sent.
 pub fn pump_output() -> usize {
+    // Nothing for a window whose page is not up yet (being created, or recreated after a browser failure): it stays queued, bounded by
+    // the shell's own back-pressure, and goes out once the page speaks.
+    if !PAGE_UP.with(|p| p.borrow().contains(&crate::perwin::current())) {
+        return 0;
+    }
     let mine = crate::window_shell_ids();
     let mut sent = 0;
     loop {
@@ -724,8 +795,21 @@ pub fn notify_exit(id: pty::SessionId) {
 
 /// Session a page message belongs to (the page puts it in `s`; messages without one mean session 1).
 fn session_of(v: &serde_json::Value) -> pty::SessionId {
-    // a number that does not fit is no session (0 is never one), instead of wrapping onto a real one
-    v["s"].as_u64().map(|n| pty::SessionId::try_from(n).unwrap_or(0)).unwrap_or(1)
+    match v.get("s") {
+        Some(id) => id.as_u64().and_then(|n| pty::SessionId::try_from(n).ok()).unwrap_or(0),
+        None => 1,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn invalid_explicit_session_ids_do_not_select_the_default_tab() {
+    use serde_json::json;
+    assert_eq!(session_of(&json!({})), 1);
+    assert_eq!(session_of(&json!({"s": 7})), 7);
+    for value in [json!(-1), json!(1.5), json!(null), json!("1"), json!(u64::from(u32::MAX) + 1)] {
+        assert_eq!(session_of(&json!({"s": value})), 0);
+    }
 }
 
 /// The bounds the current window's web view has now (client coordinates), for the tests that compare them with the window's client area.

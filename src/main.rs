@@ -105,6 +105,13 @@ fn now_ms() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
 }
 
+/// Milliseconds on a clock that only moves forward (never 0): for rate limits, timeouts and idle time, which must not jump when the
+/// system clock is changed by hand or by a time sync. `now_ms` (wall clock) is only for the log's timestamps.
+fn mono_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
 unsafe fn describe(hwnd: HWND) -> String {
     if hwnd.0.is_null() {
         return "none".to_string();
@@ -155,8 +162,53 @@ fn rotate_log_if_large() {
     }
 }
 
+/// The user's profile folder (`C:\Users\<name>`) is written as `%USERPROFILE%`, so a log attached to a bug report does not carry the
+/// Windows user name. Test builds keep paths as they are (the scripts read them).
+#[cfg(not(feature = "harness"))]
+fn redact(msg: &str) -> std::borrow::Cow<'_, str> {
+    static HOME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let home = HOME.get_or_init(|| {
+        std::env::var("USERPROFILE").ok().filter(|h| h.len() > 3)
+            .map(|h| h.chars().flat_map(char::to_lowercase).collect())
+    });
+    let Some(home) = home else { return msg.into() };
+    redact_profile(msg, home)
+}
+
+#[cfg(not(feature = "harness"))]
+fn redact_profile<'a>(msg: &'a str, lowercase_home: &str) -> std::borrow::Cow<'a, str> {
+    let lower: String = msg.chars().flat_map(char::to_lowercase).collect();
+    if !lower.contains(lowercase_home) {
+        return msg.into();
+    }
+    // A character may occupy a different number of bytes after lowercasing. Map only character
+    // boundaries so a match cannot split an original character or slice at an invalid offset.
+    let mut boundaries = Vec::new();
+    let mut folded = 0;
+    for (original, ch) in msg.char_indices() {
+        boundaries.push((folded, original));
+        folded += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+    }
+    boundaries.push((folded, msg.len()));
+    let original_offset = |offset| {
+        boundaries.binary_search_by_key(&offset, |&(folded, _)| folded).ok().map(|i| boundaries[i].1)
+    };
+    let mut out = String::with_capacity(msg.len());
+    let mut written = 0;
+    for (offset, matched) in lower.match_indices(lowercase_home) {
+        let (Some(start), Some(end)) = (original_offset(offset), original_offset(offset + matched.len())) else { continue };
+        out.push_str(&msg[written..start]);
+        out.push_str("%USERPROFILE%");
+        written = end;
+    }
+    out.push_str(&msg[written..]);
+    out.into()
+}
+
 fn log(msg: &str) {
     static WRITES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    #[cfg(not(feature = "harness"))]
+    let msg = redact(msg);
     let line = format!("{} {}", now_ms(), msg);
     // Cheap size check at start-up and then every 500 lines (not in test builds, which keep everything).
     #[cfg(not(feature = "harness"))]
@@ -298,7 +350,7 @@ unsafe fn idle_tick(hwnd: HWND) {
     if secs == 0 {
         return;
     }
-    let quiet = (now_ms() as u64).saturating_sub(LAST_OUTPUT_MS.load(Ordering::SeqCst)) >= secs * 1000;
+    let quiet = (mono_ms()).saturating_sub(LAST_OUTPUT_MS.load(Ordering::SeqCst)) >= secs * 1000;
     if quiet != IDLE_DIM.load(Ordering::SeqCst) {
         IDLE_DIM.store(quiet, Ordering::SeqCst);
         unsafe { refresh_opacity(hwnd) };
@@ -308,7 +360,7 @@ unsafe fn idle_tick(hwnd: HWND) {
 
 /// The shell produced output: remember when, and undo idle dimming at once.
 unsafe fn note_output(hwnd: HWND) {
-    LAST_OUTPUT_MS.store(now_ms() as u64, Ordering::SeqCst);
+    LAST_OUTPUT_MS.store(mono_ms(), Ordering::SeqCst);
     if IDLE_DIM.swap(false, Ordering::SeqCst) {
         unsafe { refresh_opacity(hwnd) };
         log(&format!("idle dim off (output) -> opacity {}%", effective_opacity()));
@@ -606,7 +658,7 @@ fn sanitize_notice(s: &str) -> String {
 /// the user is probably elsewhere: pulse the window border, or (window hidden) raise a tray notification.
 /// The notification text is shown to the user but never written to the log.
 fn on_attention(hwnd_i: isize, id: u32, kind: &str, text: &str) {
-    let now = now_ms() as u64;
+    let now = mono_ms();
     let last = ATTENTION_LAST.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|(i, _)| *i == id).map(|(_, t)| *t).unwrap_or(0);
     if last != 0 && now.saturating_sub(last) < ATTENTION_GAP_MS {
         log(&format!("attention: {kind} ignored (rate limit)"));
@@ -650,7 +702,10 @@ fn on_attention(hwnd_i: isize, id: u32, kind: &str, text: &str) {
 fn open_clipboard_retry() -> bool {
     use windows::Win32::System::DataExchange::OpenClipboard;
     for attempt in 0..20 {
-        if unsafe { OpenClipboard(None) }.is_ok() {
+        // owned by our window: EmptyClipboard then gives the clipboard to it, as SetClipboardData expects (with no owner it may fail)
+        let owner = perwin::current_hwnd();
+        let owner = (owner != 0).then_some(HWND(owner as *mut std::ffi::c_void));
+        if unsafe { OpenClipboard(owner) }.is_ok() {
             if attempt > 0 {
                 log(&format!("clipboard opened after {attempt} retr{}", if attempt == 1 { "y" } else { "ies" }));
             }
@@ -733,25 +788,31 @@ static OSC52_LAST: AtomicU64 = AtomicU64::new(0);
 
 pub fn on_osc52(id: u32, b64: &str) {
     use base64::Engine;
-    if cfg().osc52 != "write" {
+    const MAX_CLIPBOARD_BYTES: usize = 100_000;
+    if cfg().osc52 != "write" || shells_lock().position(id).is_none() {
         return;
     }
-    let now = now_ms() as u64;
+    let now = mono_ms();
     let last = OSC52_LAST.load(Ordering::SeqCst);
     if last != 0 && now.saturating_sub(last) < 1000 {
         log("OSC 52 write refused: more than one a second");
         return;
     }
     OSC52_LAST.store(now, Ordering::SeqCst);
-    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else {
-        log("OSC 52 write refused: not valid base64");
-        return;
-    };
-    if bytes.len() > 100_000 {
+    let encoded = b64.trim();
+    if encoded.len() > MAX_CLIPBOARD_BYTES.div_ceil(3) * 4 {
         log("OSC 52 write refused: more than 100 KB");
         return;
     }
-    let text = String::from_utf8_lossy(&bytes).to_string();
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) else {
+        log("OSC 52 write refused: not valid base64");
+        return;
+    };
+    if bytes.len() > MAX_CLIPBOARD_BYTES {
+        log("OSC 52 write refused: more than 100 KB");
+        return;
+    }
+    let text = String::from_utf8_lossy(&bytes);
     let ok = set_clipboard_text(&text);
     log(&format!("OSC 52 clipboard write from a program: {} characters, ok={ok}", text.chars().count()));
     if ok {
@@ -1391,12 +1452,13 @@ unsafe fn unregister_hotkeys(hwnd: HWND) {
 }
 
 /// Modified time of config.json when HUDshell last looked at it (normal runs only; tests never read or write the real file).
-static CFG_STAMP: Mutex<Option<std::time::SystemTime>> = Mutex::new(None);
+static CFG_STAMP: Mutex<Option<config::Stamp>> = Mutex::new(None);
 /// How many polls in a row found the file unreadable or invalid (an editor may be halfway through writing it).
 static CFG_ERRS: AtomicU32 = AtomicU32::new(0);
 
-fn cfg_mtime() -> Option<std::time::SystemTime> {
-    std::fs::metadata(config::path()).and_then(|m| m.modified()).ok()
+/// Modified time and length of config.json (an edit that keeps the time, as some tools do, still changes the length).
+fn cfg_mtime() -> Option<config::Stamp> {
+    config::stamp_of(&config::path())
 }
 
 /// Show the notices that piled up (tray notification).
@@ -1413,21 +1475,13 @@ unsafe fn poll_config(hwnd: HWND) {
         return;
     }
     let Some(m) = cfg_mtime() else { return };
-    {
-        let mut stamp = lock_or_recover(&CFG_STAMP);
-        match *stamp {
-            None => {
-                *stamp = Some(m);
-                return;
-            }
-            Some(prev) if prev == m => return,
-            _ => {}
-        }
+    if *lock_or_recover(&CFG_STAMP) == Some(m) {
+        return;
     }
     match config::try_load() {
-        Ok(c) => {
+        Ok((c, stamp)) => {
             CFG_ERRS.store(0, Ordering::SeqCst);
-            *lock_or_recover(&CFG_STAMP) = Some(m);
+            *lock_or_recover(&CFG_STAMP) = Some(stamp);
             unsafe { reload_with(hwnd, c, false) };
         }
         Err(e) => {
@@ -1445,8 +1499,9 @@ unsafe fn poll_config(hwnd: HWND) {
 /// The tray menu's "Reload settings": read the file now.
 unsafe fn reload_now(hwnd: HWND) {
     match config::try_load() {
-        Ok(c) => {
-            *lock_or_recover(&CFG_STAMP) = cfg_mtime();
+        Ok((c, stamp)) => {
+            CFG_ERRS.store(0, Ordering::SeqCst);
+            *lock_or_recover(&CFG_STAMP) = Some(stamp);
             unsafe { reload_with(hwnd, c, true) };
         }
         Err(e) => {
@@ -1506,6 +1561,10 @@ unsafe fn apply_config_change(hwnd: HWND, new: &config::Config, changed: &[Strin
             CLICK_THROUGH.store(new.click_through, Ordering::SeqCst);
             unsafe { refresh_pointer_style(wh) };
         }
+        if has("tab_program") {
+            // each window looks up the programs of its own shells
+            let _ = unsafe { SetTimer(Some(wh), 5, 2000, None) };
+        }
         if has("opacity") || has("active_opacity") || has("idle_dim_seconds") || has("idle_opacity") || has("ghost_opacity") {
             unsafe { refresh_opacity(wh) };
         }
@@ -1529,9 +1588,6 @@ unsafe fn apply_config_change(hwnd: HWND, new: &config::Config, changed: &[Strin
             let registered = register_hotkeys(hwnd, &new.hotkeys);
             notice_altgr_clashes(&registered);
         }
-    }
-    if has("tab_program") {
-        let _ = unsafe { SetTimer(Some(hwnd), 5, 2000, None) };
     }
     if has("tabs") || has("profiles") || has("default_profile") || has("tab_program") {
         push_tabs();
@@ -2433,7 +2489,7 @@ fn close_active_shell() {
         return;
     }
     let step = if pty::has_session(id) {
-        shells_lock().request_close(id, now_ms() as u64)
+        shells_lock().request_close(id, mono_ms())
     } else {
         shells::CloseStep::Close
     };
@@ -2461,15 +2517,14 @@ fn close_shell(id: u32) {
         }
         // The last shell is never removed: it starts over (fresh shell, same tab).
         pty::close(id);
+        forget_shell_move(id);
         log(&format!("shell {id} was the last one: starting it again"));
         wv::post(&serde_json::json!({ "t": "reset", "s": id }).to_string());
         return;
     }
     pty::close(id);
+    forget_shell_state(id);
     remove_shell_from_window(id);
-    if let Ok(mut l) = SPAWN_PROFILES.lock() {
-        l.retain(|(i, _)| *i != id);
-    }
     log(&format!("shell {id} closed"));
 }
 
@@ -2592,6 +2647,17 @@ fn set_autostart(on: bool) -> bool {
     }
 }
 
+/// The tray menu's "Third-party licences": the notices compiled into the exe are written next to the log, and a notification says where.
+unsafe fn write_notices(hwnd: HWND) {
+    let Some(a) = assets::find("/notices.txt") else { return };
+    let p = config::local_app_data().join("HUDshell").join("THIRD-PARTY-NOTICES.txt");
+    let msg = match std::fs::create_dir_all(p.parent().unwrap_or(&p)).and_then(|_| std::fs::write(&p, a.data)) {
+        Ok(()) => format!("The licences of the code HUDshell embeds were written to {}", p.display()),
+        Err(e) => format!("The licence notices could not be written ({e})"),
+    };
+    unsafe { tray_notify_icon(hwnd, "HUDshell", &msg, false) };
+}
+
 /// Show a balloon/toast from the tray icon (hotkey conflicts, bad config).
 unsafe fn tray_notify(hwnd: HWND, title: &str, text: &str) {
     unsafe { tray_notify_icon(hwnd, title, text, true) };
@@ -2704,6 +2770,7 @@ unsafe fn tray_menu(hwnd: HWND) {
             let label = windows::core::HSTRING::from(format!("Clear the exclusive-fullscreen list ({learned})"));
             let _ = AppendMenuW(menu, MF_STRING, 18, PCWSTR(label.as_ptr()));
         }
+        let _ = AppendMenuW(menu, MF_STRING, 19, w!("Third-party licences..."));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, 5, w!("Quit HUDshell"));
     }
@@ -2747,6 +2814,7 @@ unsafe fn tray_menu(hwnd: HWND) {
             11 => layout_cycle(),
             12 => pane_zoom(),
             13 => reload_now(hwnd),
+            19 => write_notices(hwnd),
             18 => {
                 cfg_update(|c| c.exclusive_programs.clear());
                 log("exclusive-fullscreen list cleared from the tray menu");
@@ -2861,7 +2929,7 @@ unsafe fn create_window(id: u32, profile: &str, at: Option<[i32; 4]>) -> Option<
         l.set_split(c.split[0], c.split[1]);
     }
     LAYOUT_STARTED.store(true, Ordering::SeqCst); // the configured start layout belongs to the first window
-    LAST_OUTPUT_MS.store(now_ms() as u64, Ordering::SeqCst);
+    LAST_OUTPUT_MS.store(mono_ms(), Ordering::SeqCst);
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         reassert_topmost(hwnd);
@@ -2873,7 +2941,9 @@ unsafe fn create_window(id: u32, profile: &str, at: Option<[i32; 4]>) -> Option<
             let _ = SetTimer(Some(hwnd), 5, 2000, None);
         }
     }
-    match unsafe { wv::init(hwnd, id) } {
+    let init = unsafe { wv::init(hwnd, id) };
+    repost_quit();
+    match init {
         Ok(()) => {
             let _ = unsafe { SetTimer(Some(hwnd), 9, 2000, None) };
             log(&format!("window {serial} created (hwnd 0x{:X}) with shell {id}", hwnd.0 as usize))
@@ -2898,8 +2968,17 @@ enum MoveKind {
     ToNext,
 }
 
-/// Moves waiting for the page's snapshot of the shell: (shell, kind, window it leaves, when asked).
-static PENDING_MOVES: Mutex<Vec<(u32, MoveKind, u32, std::time::Instant)>> = Mutex::new(Vec::new());
+struct PendingMove {
+    shell: u32,
+    kind: MoveKind,
+    owner: u32,
+    request: u32,
+    requested_at: std::time::Instant,
+}
+
+/// Moves waiting for the source page's snapshot.
+static PENDING_MOVES: Mutex<Vec<PendingMove>> = Mutex::new(Vec::new());
+static NEXT_MOVE_REQUEST: AtomicU32 = AtomicU32::new(1);
 /// The terminal text (screen and scrollback) a page handed over for a shell that is moving, until the shell's new page is ready.
 static SNAPSHOTS: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
 const SNAPSHOT_WAIT_MS: u64 = 1500;
@@ -2907,13 +2986,17 @@ const SNAPSHOT_WAIT_MS: u64 = 1500;
 /// A shell is about to move into another window: ask its page for a snapshot of the screen and scrollback first (the new page has no history
 /// of it). The move itself happens when the snapshot arrives (`on_snapshot`), or after `SNAPSHOT_WAIT_MS` without it.
 fn begin_move(id: u32, kind: MoveKind) {
-    if id == 0 || PENDING_MOVES.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|(i, ..)| *i == id) {
+    if id == 0 || shells_lock().position(id).is_none()
+        || lock_or_recover(&PENDING_MOVES).iter().any(|m| m.shell == id) {
         return;
     }
     // a snapshot left from an earlier move that never finished must not stand in for this one
     SNAPSHOTS.lock().unwrap_or_else(|p| p.into_inner()).retain(|(i, _)| *i != id);
-    PENDING_MOVES.lock().unwrap_or_else(|p| p.into_inner()).push((id, kind, perwin::current(), std::time::Instant::now()));
-    wv::post(&serde_json::json!({ "t": "snapshot", "s": id }).to_string());
+    let request = NEXT_MOVE_REQUEST.fetch_add(1, Ordering::Relaxed);
+    lock_or_recover(&PENDING_MOVES).push(PendingMove {
+        shell: id, kind, owner: perwin::current(), request, requested_at: std::time::Instant::now(),
+    });
+    wv::post(&serde_json::json!({ "t": "snapshot", "s": id, "request": request }).to_string());
     let hwnd = perwin::current_hwnd();
     if hwnd != 0 {
         let _ = unsafe { SetTimer(Some(HWND(hwnd as *mut std::ffi::c_void)), 8, SNAPSHOT_WAIT_MS as u32, None) };
@@ -2921,9 +3004,11 @@ fn begin_move(id: u32, kind: MoveKind) {
 }
 
 /// The page handed over the snapshot of shell `id`: keep it and let the window that is waiting carry the move out.
-pub fn on_snapshot(id: u32, data: &str) {
-    let from = PENDING_MOVES.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|(i, ..)| *i == id).map(|(_, _, f, _)| *f);
-    let Some(from) = from else { return };
+pub fn on_snapshot(id: u32, request: u32, data: &str) {
+    let from = perwin::current();
+    if !lock_or_recover(&PENDING_MOVES).iter().any(|m| m.shell == id && m.owner == from && m.request == request) {
+        return;
+    }
     if !data.is_empty() {
         let mut s = SNAPSHOTS.lock().unwrap_or_else(|p| p.into_inner());
         s.retain(|(i, _)| *i != id);
@@ -2931,16 +3016,43 @@ pub fn on_snapshot(id: u32, data: &str) {
     }
     if let Some(h) = perwin::hwnd_of(from) {
         // posted: a window cannot be created from inside the page's message callback
-        let _ = unsafe { PostMessageW(Some(HWND(h as *mut std::ffi::c_void)), WM_APP_MOVE_READY, WPARAM(id as usize), LPARAM(0)) };
+        let _ = unsafe { PostMessageW(Some(HWND(h as *mut std::ffi::c_void)), WM_APP_MOVE_READY, WPARAM(id as usize), LPARAM(request as isize)) };
     }
 }
 
+#[cfg(test)]
+#[test]
+fn a_pending_shell_move_accepts_only_its_own_snapshot() {
+    let shell = u32::MAX;
+    let owner = u32::MAX - 1;
+    let request = 2;
+    lock_or_recover(&PENDING_MOVES).push(PendingMove {
+        shell, owner, request, kind: MoveKind::Detach, requested_at: std::time::Instant::now(),
+    });
+    {
+        let _window = perwin::enter(owner - 1);
+        on_snapshot(shell, request, "wrong window");
+        finish_move(shell, request);
+    }
+    assert!(!lock_or_recover(&SNAPSHOTS).iter().any(|(id, _)| *id == shell));
+    {
+        let _window = perwin::enter(owner);
+        on_snapshot(shell, request - 1, "previous move");
+        finish_move(shell, request - 1);
+        assert!(!lock_or_recover(&SNAPSHOTS).iter().any(|(id, _)| *id == shell));
+        on_snapshot(shell, request, "source window");
+    }
+    assert!(lock_or_recover(&SNAPSHOTS).iter().any(|(id, text)| *id == shell && text == "source window"));
+    forget_shell_state(shell);
+}
+
 /// Carry out a move that was waiting for its snapshot (the current window is the one the shell leaves).
-fn finish_move(id: u32) {
+fn finish_move(id: u32, request: u32) {
+    let from = perwin::current();
     let kind = {
-        let mut p = PENDING_MOVES.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(i) = p.iter().position(|(s, ..)| *s == id) else { return };
-        p.remove(i).1
+        let mut p = lock_or_recover(&PENDING_MOVES);
+        let Some(i) = p.iter().position(|m| m.shell == id && m.owner == from && m.request == request) else { return };
+        p.remove(i).kind
     };
     match kind {
         MoveKind::Detach => detach_shell_now(id),
@@ -2952,11 +3064,15 @@ fn finish_move(id: u32) {
     }
 }
 
-/// A shell is gone with its window: forget what was kept for it.
-fn forget_shell_state(id: u32) {
+fn forget_shell_move(id: u32) {
     SNAPSHOTS.lock().unwrap_or_else(|p| p.into_inner()).retain(|(i, _)| *i != id);
     PENDING_REDRAW.lock().unwrap_or_else(|p| p.into_inner()).retain(|i| *i != id);
-    PENDING_MOVES.lock().unwrap_or_else(|p| p.into_inner()).retain(|(i, ..)| *i != id);
+    lock_or_recover(&PENDING_MOVES).retain(|m| m.shell != id);
+}
+
+/// A shell is gone for good: forget its move state and start profile.
+fn forget_shell_state(id: u32) {
+    forget_shell_move(id);
     if let Ok(mut l) = SPAWN_PROFILES.lock() {
         l.retain(|(i, _)| *i != id);
     }
@@ -2965,16 +3081,14 @@ fn forget_shell_state(id: u32) {
 /// Timer 8 of a window: moves whose snapshot never came go ahead without it.
 fn finish_overdue_moves() {
     let me = perwin::current();
-    let due: Vec<u32> = PENDING_MOVES
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
+    let due: Vec<(u32, u32)> = lock_or_recover(&PENDING_MOVES)
         .iter()
-        .filter(|(_, _, from, at)| *from == me && at.elapsed().as_millis() as u64 >= SNAPSHOT_WAIT_MS - 100)
-        .map(|(i, ..)| *i)
+        .filter(|m| m.owner == me && m.requested_at.elapsed().as_millis() as u64 >= SNAPSHOT_WAIT_MS - 100)
+        .map(|m| (m.shell, m.request))
         .collect();
-    for id in due {
+    for (id, request) in due {
         log(&format!("move of shell {id}: no snapshot came, going ahead without its scrollback"));
-        finish_move(id);
+        finish_move(id, request);
     }
 }
 
@@ -3144,7 +3258,7 @@ unsafe fn keep_on_screen(hwnd: HWND) {
     let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     let new_dpi = if unsafe { GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) }.is_ok() { dx as i32 } else { old_dpi };
     // windows rescued by the same display change sit along a diagonal instead of on top of each other
-    let now = now_ms() as u64;
+    let now = mono_ms();
     let index = if now.saturating_sub(RESCUE_AT.swap(now, Ordering::SeqCst)) < 3000 { RESCUE_COUNT.fetch_add(1, Ordering::SeqCst) + 1 } else { RESCUE_COUNT.store(0, Ordering::SeqCst); 0 };
     let step = unsafe { scaled(hwnd, 36) };
     let r = place::rescue_rect((g.w, g.h), (old_dpi, new_dpi), work, margin, index as i32, step);
@@ -3190,7 +3304,7 @@ unsafe fn window_gone(hwnd: HWND) -> bool {
     wv::forget_current();
     let gone_serial = perwin::current();
     // moves that were waiting for this window can never finish: drop them so those shells can move again
-    PENDING_MOVES.lock().unwrap_or_else(|p| p.into_inner()).retain(|(_, _, from, _)| *from != gone_serial);
+    lock_or_recover(&PENDING_MOVES).retain(|m| m.owner != gone_serial);
     perwin::unregister(hwnd.0 as isize);
     unsafe { remove_tray(hwnd) };
     unsafe { unregister_hotkeys(hwnd) };
@@ -3371,6 +3485,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 keep_on_screen(hwnd);
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
+            WM_DPICHANGED if lparam.0 == 0 => DefWindowProcW(hwnd, msg, wparam, lparam),
             WM_DPICHANGED => {
                 // The window was moved to a monitor with another scaling. Keep its size in logical (scaled) terms:
                 // take the rectangle Windows suggests, so it neither shrinks nor grows relative to the text.
@@ -3433,12 +3548,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 LRESULT(0)
             }
             WM_APP_MOVE_READY => {
-                finish_move(wparam.0 as u32);
+                finish_move(wparam.0 as u32, lparam.0 as u32);
                 LRESULT(0)
             }
             pty::WM_APP_PTY_EXIT => {
                 pump_all_windows();
-                wv::notify_exit(wparam.0 as pty::SessionId);
+                let id = wparam.0 as pty::SessionId;
+                // A tab can reuse this ID between closing one PTY and starting its replacement.
+                if pty::session_exited(id) == Some(true) {
+                    wv::notify_exit(id);
+                }
                 LRESULT(0)
             }
             #[cfg(feature = "harness")]
@@ -3463,6 +3582,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     poll_programs();
                 } else if wparam.0 == 6 {
                     poll_config(hwnd);
+                    // notices raised outside a reload (a WebView2 update, a hotkey lost when a window closed) are shown here
+                    flush_notices(hwnd);
                 } else if wparam.0 == 3 {
                     let _ = KillTimer(Some(hwnd), 3);
                     wv::log_children(hwnd);
@@ -3500,9 +3621,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 DRAG_MOVED.store(false, Ordering::SeqCst);
                 begin_group_drag(hwnd, &wr);
                 foreground_note("at size/move start");
+                // test builds only: a 100 ms note of who has the foreground during a drag (it names other programs' window classes)
+                #[cfg(feature = "harness")]
                 let _ = SetTimer(Some(hwnd), 2, 100, None);
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
+            WM_MOVING if lparam.0 == 0 => DefWindowProcW(hwnd, msg, wparam, lparam),
             WM_MOVING => {
                 // lparam points at the rectangle the window is about to occupy; snapping edits it in place.
                 let r = unsafe { &mut *(lparam.0 as *mut RECT) };
@@ -3546,6 +3670,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 save_geometry(hwnd);
                 if window_gone(hwnd) {
                     pty::shutdown();
+                    if PERSIST.load(Ordering::SeqCst) {
+                        let _ = std::fs::remove_file(running_marker());
+                    }
+                    log("exit: normal");
+                    QUIT_POSTED.store(true, Ordering::SeqCst);
                     PostQuitMessage(0);
                 }
                 LRESULT(0)
@@ -3569,8 +3698,53 @@ unsafe fn bring_forward(hwnd: HWND) {
     log(&format!("second launch: brought the running window forward (was hidden: {was_hidden})"));
 }
 
+/// Diagnostics a bug report needs: a panic is written to the log (message and source line) before the process ends, and the log starts
+/// with the version and Windows build. A marker file shows whether the previous run ended normally.
+fn start_diagnostics() {
+    std::panic::set_hook(Box::new(|info| {
+        let place = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
+        let what = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "(no message)".into());
+        let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
+        log(&format!("PANIC in thread '{thread}' at {place}: {what} (HUDshell ends now; every shell closes with it)"));
+    }));
+    log(&format!(
+        "start: HUDshell {} (windows build {}, {})",
+        env!("CARGO_PKG_VERSION"),
+        wv::windows_build(),
+        if cfg!(feature = "harness") { "test build" } else { "release build" }
+    ));
+}
+
+/// Set when the last window went and the quit message was posted. WebView2 start-up waits in a message loop of its own that takes a
+/// quit message off the queue and drops it, so after every such wait the quit is posted again (`repost_quit`).
+static QUIT_POSTED: AtomicBool = AtomicBool::new(false);
+
+/// After a wait that ran its own message loop: if the program was asked to end meanwhile, ask again (the loop swallowed the request).
+fn repost_quit() {
+    if QUIT_POSTED.load(Ordering::SeqCst) {
+        log("a quit request arrived during WebView2 start-up: posting it again");
+        unsafe { PostQuitMessage(0) };
+    }
+}
+
+/// `running` exists while HUDshell runs and is removed when it quits normally: found at start, the last run crashed or was killed.
+fn running_marker() -> std::path::PathBuf {
+    config::local_app_data().join("HUDshell").join("running")
+}
+
 fn main() -> windows::core::Result<()> {
+    start_diagnostics();
     unsafe {
+        // DLLs loaded from now on come from System32 only, never from the exe's folder or the current folder (a DLL dropped next to
+        // hudshell.exe in Downloads must not be picked up). The static imports are covered by /DEPENDENTLOADFLAG (build.rs).
+        use windows::Win32::System::LibraryLoader::{SetDefaultDllDirectories, SetDllDirectoryW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+        let _ = SetDllDirectoryW(w!(""));
         ACTIVATE_MSG.store(RegisterWindowMessageW(w!("HUDshell.Activate")), Ordering::SeqCst);
         // Single instance: a stale copy would silently hold the hotkeys.
         let _guard = windows::Win32::System::Threading::CreateMutexW(
@@ -3607,6 +3781,19 @@ fn main() -> windows::core::Result<()> {
         let test_mode = is_test_mode();
         PERSIST.store(!test_mode, Ordering::SeqCst);
         let loaded = if test_mode { config::Config::default() } else { config::load() };
+        if !test_mode {
+            *lock_or_recover(&CFG_STAMP) = config::known_stamp();
+            let marker = running_marker();
+            if marker.exists() {
+                log("start: the previous run did not end normally (crash, a killed process or a power cut)");
+                notice(&format!(
+                    "HUDshell did not end normally last time. If something went wrong, the log is in {}",
+                    config::local_app_data().join("HUDshell").display()
+                ));
+            }
+            let _ = std::fs::create_dir_all(marker.parent().unwrap_or(&marker));
+            let _ = std::fs::write(&marker, b"");
+        }
         #[cfg(feature = "harness")]
         let loaded = harness::override_config(loaded);
         if let Ok(mut g) = CFG.lock() {
@@ -3710,7 +3897,7 @@ fn main() -> windows::core::Result<()> {
             CLICK_THROUGH.store(false, Ordering::SeqCst);
         }
         refresh_pointer_style(hwnd);
-        LAST_OUTPUT_MS.store(now_ms() as u64, Ordering::SeqCst);
+        LAST_OUTPUT_MS.store(mono_ms(), Ordering::SeqCst);
         if loaded.start_ghost {
             ghost_on(hwnd);
         }
@@ -3744,7 +3931,9 @@ fn main() -> windows::core::Result<()> {
             );
             log("initializing WebView2 (windowed hosting)");
             pty::set_wake_target(hwnd.0 as isize);
-            match wv::init(hwnd, 1) {
+            let init = wv::init(hwnd, 1);
+            repost_quit();
+            match init {
                 Ok(()) => {
                     log("WebView2 ready");
                     let _ = SetTimer(Some(hwnd), 3, 1500, None);
@@ -3781,3 +3970,6 @@ fn main() -> windows::core::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod proptests;

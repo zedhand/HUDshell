@@ -15,12 +15,10 @@ A check cannot go missing quietly any more: each suite runs inside a guard that 
 all, or when a script error (indexing `$null`, a method on `$null`) was raised while it ran; a suite name that does not exist is a FAIL too, and so is a
 run in which no check ran. The `static` suite fails (it does not pass) when the release exe, the harness exe or a UI file is missing, and the runner
 sends no key or click for `static`.
-At the start of a run the previous `hudshell-test.log` is set aside as `hudshell-test.log.old` (git ignores it), so the log the checks read stays short.
-A `hudshell.exe` that is not under this repository or the run's scratch folder is the person's own copy: the preflight reports it and stops (exit code 3)
-instead of killing it. If a run is stopped while it changes the taskbar settings, the backup it left is applied at the next start; if the config
-suites fail, the scratch folder with the backup of `config.json` is kept and its path is printed.
+After a desktop run clears preflight, the previous `hudshell-test.log` is set aside as `hudshell-test.log.old` (git ignores it), so the log the checks read stays short.
+Preflight reports any `hudshell.exe` started outside the current run and stops with exit code 200. If a run stops while it changes the taskbar or config settings, the next desktop run attempts to restore the backups. The runner reports the local `.claude/scratch-archive` location when a backup still needs recovery.
 
-**Before you run it:** the `ui`, `clickfocus`, `autotest`, `clipboard`, `hideshow`, `input` and `cost` suites send real hotkeys
+**Before you run it:** the `ui`, `clickfocus`, `autotest`, `clipboard`, `hideshow`, `input`, `snap`, `windowsnap`, `tileoff`, `tabsui`, `qol`, `kbd` and `cost` suites send real hotkeys
 (Ctrl+Alt+letter) and some move and click the real mouse (`input` also drags and resizes the window; `kbd` switches the keyboard layout to German and French while it runs and back at the end, so Windows shows it for every window meanwhile) or paste with the real keyboard, so do not use the
 keyboard or mouse while they run (the cursor, clipboard text and your settings file are restored afterwards).
 `config` and `release` run the normal build against `%APPDATA%\HUDshell\config.json` (and send the real Ctrl+Alt+X / Ctrl+Alt+Q hotkeys): an

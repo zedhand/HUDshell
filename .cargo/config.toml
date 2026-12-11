@@ -1,0 +1,9 @@
+# Build settings shared by every build (debug, harness, tests). scripts/build-release.ps1 sets CARGO_ENCODED_RUSTFLAGS, which
+# replaces these, so it repeats them.
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+  # The C runtime is linked in: no VCRUNTIME140.dll to be missing on a clean PC or to be planted next to the exe.
+  "-C", "target-feature=+crt-static",
+  # Control Flow Guard (an exploit mitigation Windows enforces for indirect calls).
+  "-C", "control-flow-guard",
+]

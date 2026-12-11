@@ -22,7 +22,7 @@ use windows::Win32::System::JobObjects::{
 };
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Threading::{
-    CreateProcessW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList, ResumeThread,
+    CreateProcessW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList, ResumeThread, TerminateProcess,
     UpdateProcThreadAttribute, WaitForSingleObject, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
     EXTENDED_STARTUPINFO_PRESENT, INFINITE,
     LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
@@ -46,6 +46,29 @@ pub const WM_APP_PTY_EXIT: u32 = 0x8000 + 2;
 const MAX_QUEUED_BYTES: usize = 1 << 20;
 /// Input waiting for a shell that does not read it is dropped beyond this (it would otherwise pile up without bound).
 const MAX_PENDING_INPUT: usize = 8 << 20;
+
+#[derive(Debug, PartialEq, Eq)]
+enum InputQueueError {
+    Full,
+    Closed,
+}
+
+fn queue_input(pending: &AtomicUsize, tx: &mpsc::Sender<Vec<u8>>, bytes: Vec<u8>) -> Result<(), InputQueueError> {
+    let len = bytes.len();
+    let mut used = pending.load(Ordering::SeqCst);
+    loop {
+        let total = used.checked_add(len).filter(|&total| total <= MAX_PENDING_INPUT).ok_or(InputQueueError::Full)?;
+        match pending.compare_exchange_weak(used, total, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => break,
+            Err(actual) => used = actual,
+        }
+    }
+    if tx.send(bytes).is_err() {
+        pending.fetch_sub(len, Ordering::SeqCst);
+        return Err(InputQueueError::Closed);
+    }
+    Ok(())
+}
 
 /// Id of a shell session (the page names its views with the same number).
 pub type SessionId = u32;
@@ -102,6 +125,19 @@ struct Session {
     cols: i16,
     rows: i16,
     shared: Arc<Shared>,
+}
+
+impl Session {
+    fn resize_to(&mut self, cols: i16, rows: i16) {
+        if (self.cols, self.rows) == (cols, rows) {
+            return;
+        }
+        // The resizer thread calls ConPTY because resizing can wait for the console host.
+        if self.resize_tx.send((cols, rows)).is_ok() {
+            self.cols = cols;
+            self.rows = rows;
+        }
+    }
 }
 
 static SESSIONS: Mutex<Vec<Session>> = Mutex::new(Vec::new());
@@ -267,10 +303,17 @@ pub fn take_chunk_for(ids: &[SessionId]) -> Option<(SessionId, Vec<u8>)> {
 
 /// A shell is running (started and not yet exited) for this session.
 pub fn has_session(id: SessionId) -> bool {
+    session_exited(id) == Some(false)
+}
+
+/// Whether the recorded shell has exited. A closed or not-yet-started session has no record.
+pub fn session_exited(id: SessionId) -> Option<bool> {
     SESSIONS
         .lock()
-        .map(|s| s.iter().any(|x| x.id == id && !x.shared.exited.load(Ordering::SeqCst)))
-        .unwrap_or(false)
+        .ok()?
+        .iter()
+        .find(|s| s.id == id)
+        .map(|s| s.shared.exited.load(Ordering::SeqCst))
 }
 
 /// Ids of all sessions that exist (running or finished), in creation order.
@@ -530,7 +573,15 @@ unsafe fn spawn_inner(hwnd: isize, id: SessionId, cols: i16, rows: i16, opts: &S
         let assigned = job.map(|j| AssignProcessToJobObject(j, pi.hProcess).is_ok()).unwrap_or(false);
         log(&format!("pty: job object configured={} assigned={assigned}", job.is_some()));
         // Started suspended: it runs only now, inside its job.
-        ResumeThread(pi.hThread);
+        if ResumeThread(pi.hThread) == u32::MAX {
+            let _ = TerminateProcess(pi.hProcess, 1);
+            let _ = CloseHandle(pi.hThread);
+            let _ = CloseHandle(pi.hProcess);
+            if let Some(j) = job {
+                let _ = CloseHandle(j);
+            }
+            return Err(format!("{path}: the shell could not be started (resume failed)"));
+        }
         let _ = CloseHandle(pi.hThread);
 
         let shared = Arc::new(Shared {
@@ -572,7 +623,7 @@ unsafe fn spawn_inner(hwnd: isize, id: SessionId, cols: i16, rows: i16, opts: &S
                 let chunk = buf[..n as usize].to_vec();
                 {
                     let mut q = rd_shared.queue.lock().unwrap_or_else(|p| p.into_inner());
-                    while q.bytes > MAX_QUEUED_BYTES && !rd_shared.closing.load(Ordering::SeqCst) {
+                    while q.bytes + chunk.len() > MAX_QUEUED_BYTES && !rd_shared.closing.load(Ordering::SeqCst) {
                         q = rd_shared.cv.wait(q).unwrap_or_else(|p| p.into_inner());
                     }
                     if rd_shared.closing.load(Ordering::SeqCst) {
@@ -594,17 +645,20 @@ unsafe fn spawn_inner(hwnd: isize, id: SessionId, cols: i16, rows: i16, opts: &S
         let wr_shared = shared.clone();
         std::thread::spawn(move || {
             let h = HANDLE(in_i as *mut c_void);
-            'write: for data in rx {
+            for data in rx {
                 let mut off = 0usize;
                 while off < data.len() {
                     let mut w = 0u32;
-                    if unsafe { WriteFile(h, Some(&data[off..]), Some(&mut w), None) }.is_err() {
-                        log("pty writer: WriteFile failed");
-                        break 'write;
+                    if unsafe { WriteFile(h, Some(&data[off..]), Some(&mut w), None) }.is_err() || w == 0 {
+                        log("pty writer: WriteFile failed or made no progress");
+                        break;
                     }
                     off += w as usize;
                 }
                 wr_shared.pending_in.fetch_sub(data.len(), Ordering::SeqCst);
+                if off < data.len() {
+                    break;
+                }
             }
             let _ = unsafe { CloseHandle(h) };
         });
@@ -668,9 +722,8 @@ unsafe fn spawn_inner(hwnd: isize, id: SessionId, cols: i16, rows: i16, opts: &S
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 let bytes = format!("{cmd}\r").into_bytes();
-                cmd_shared.pending_in.fetch_add(bytes.len(), Ordering::SeqCst);
-                if tx2.send(bytes).is_err() {
-                    cmd_shared.pending_in.store(0, Ordering::SeqCst);
+                if queue_input(&cmd_shared.pending_in, &tx2, bytes) == Err(InputQueueError::Full) {
+                    log(&format!("pty: session {id} input queue is full; profile start command dropped"));
                 }
             });
         }
@@ -714,31 +767,80 @@ pub fn write_to(id: SessionId, bytes: Vec<u8>) {
     if let Ok(s) = SESSIONS.lock()
         && let Some(s) = s.iter().find(|s| s.id == id) {
             let n = bytes.len();
-            if s.shared.pending_in.load(Ordering::SeqCst) + n > MAX_PENDING_INPUT {
+            if queue_input(&s.shared.pending_in, &s.tx, bytes) == Err(InputQueueError::Full) {
                 log(&format!("pty: session {id} is not reading its input; {n} byte(s) dropped"));
-                return;
-            }
-            s.shared.pending_in.fetch_add(n, Ordering::SeqCst);
-            if s.tx.send(bytes).is_err() {
-                s.shared.pending_in.fetch_sub(n, Ordering::SeqCst);
             }
         }
+}
+
+#[cfg(test)]
+#[test]
+fn input_queue_enforces_the_cap_and_rolls_back_a_disconnected_send() {
+    let pending = AtomicUsize::new(MAX_PENDING_INPUT - 1);
+    let (tx, rx) = mpsc::channel();
+    assert_eq!(queue_input(&pending, &tx, vec![1, 2]), Err(InputQueueError::Full));
+    assert_eq!(queue_input(&pending, &tx, vec![1]), Ok(()));
+    assert_eq!(pending.load(Ordering::SeqCst), MAX_PENDING_INPUT);
+    assert_eq!(rx.recv().unwrap(), vec![1]);
+    pending.fetch_sub(1, Ordering::SeqCst);
+    drop(rx);
+    assert_eq!(queue_input(&pending, &tx, vec![3]), Err(InputQueueError::Closed));
+    assert_eq!(pending.load(Ordering::SeqCst), MAX_PENDING_INPUT - 1);
+}
+
+#[cfg(test)]
+#[test]
+fn competing_input_producers_share_the_same_budget() {
+    let pending = AtomicUsize::new(MAX_PENDING_INPUT - 1);
+    let (tx, _rx) = mpsc::channel();
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| queue_input(&pending, &tx, vec![1]));
+        let second = scope.spawn(|| queue_input(&pending, &tx, vec![2]));
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    assert!(matches!((first, second), (Ok(()), Err(InputQueueError::Full)) | (Err(InputQueueError::Full), Ok(()))));
+    assert_eq!(pending.load(Ordering::SeqCst), MAX_PENDING_INPUT);
 }
 
 /// Make the shell of session `id` repaint its screen: the pseudoconsole redraws when its size changes, so it is made one column narrower and
 /// then given `cols` x `rows` (used when a shell moves into a new window whose page has no history of it).
 pub fn redraw(id: SessionId, cols: i64, rows: i64) {
-    resize(id, (cols - 1).max(2), rows);
+    let cols = cols.clamp(1, 500) as i16;
+    let rows = rows.clamp(1, 300) as i16;
+    let temporary_cols = if cols == 1 { 2 } else { cols - 1 };
+    let shared = {
+        let Ok(mut sessions) = SESSIONS.lock() else { return };
+        let Some(session) = sessions.iter_mut().find(|s| s.id == id) else { return };
+        session.resize_to(temporary_cols, rows);
+        session.shared.clone()
+    };
     // the second size follows from a worker thread, so the UI thread does not sleep
-    let narrow = ((cols - 1).max(2).clamp(1, 500) as i16, rows.clamp(1, 300) as i16);
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(60));
-        // only if nothing resized it meanwhile (a newer size from the page wins)
-        let unchanged = SESSIONS.lock().map(|l| l.iter().any(|s| s.id == id && (s.cols, s.rows) == narrow)).unwrap_or(false);
-        if unchanged {
-            resize(id, cols, rows);
+        // A restart can reuse the ID. Restore the size only on the same session, and only
+        // while the temporary size is still current.
+        if let Ok(mut sessions) = SESSIONS.lock()
+            && let Some(session) = sessions.iter_mut().find(|s| s.id == id && Arc::ptr_eq(&s.shared, &shared))
+            && (session.cols, session.rows) == (temporary_cols, rows)
+        {
+            session.resize_to(cols, rows);
         }
     });
+}
+
+#[cfg(test)]
+#[test]
+fn redraw_accepts_out_of_range_dimensions() {
+    // No pseudoconsole is allocated for a missing session.
+    redraw(0, i64::MIN, i64::MAX);
+    redraw(0, i64::MAX, i64::MIN);
+}
+
+#[cfg(test)]
+#[test]
+fn a_removed_or_not_yet_started_shell_is_not_an_exited_shell() {
+    assert_eq!(session_exited(0), None);
+    assert!(!has_session(0));
 }
 
 pub fn resize(id: SessionId, cols: i64, rows: i64) {
@@ -746,13 +848,7 @@ pub fn resize(id: SessionId, cols: i64, rows: i64) {
     let rows = rows.clamp(1, 300) as i16;
     if let Ok(mut list) = SESSIONS.lock()
         && let Some(s) = list.iter_mut().find(|s| s.id == id) {
-            if s.cols == cols && s.rows == rows {
-                return; // drop no-op resizes
-            }
-            // The resizer thread does the call (it can wait for the console host) and skips a closed pseudoconsole.
-            let _ = s.resize_tx.send((cols, rows));
-            s.cols = cols;
-            s.rows = rows;
+            s.resize_to(cols, rows);
         }
 }
 

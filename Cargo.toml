@@ -2,6 +2,8 @@
 name = "hudshell"
 version = "0.1.0"
 edition = "2024"
+# the compiler release builds are made and tested with (rust-toolchain.toml follows stable MSVC)
+rust-version = "1.99"
 description = "A compact always-on-top PowerShell 7 terminal for Windows 11"
 license = "MIT"
 
@@ -23,4 +25,7 @@ opt-level = "s"
 [features]
 # Test harness (scripted scenarios, DevTools-protocol key injection, input injectors). Never in a normal build.
 harness = []
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
 

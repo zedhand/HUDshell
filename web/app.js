@@ -598,7 +598,7 @@
         // The host is about to move this shell into another window: hand over its screen and scrollback as terminal text.
         let data = '';
         try { if (v) data = v.ser.serialize(); } catch (e) { send({ t: 'jserror', where: 'serialize', msg: String(e) }); }
-        sendS(sid, { t: 'snap', data });
+        sendS(sid, { t: 'snap', request: m.request, data });
         break;
       }
       case 'restore':

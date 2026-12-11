@@ -1776,7 +1776,9 @@ unsafe fn run_action(hwnd: HWND, act: &str) {
         // The host creates a session; the page builds its view and answers "ready", which starts the shell.
         let id = NEXT_TEST_SESSION.fetch_add(1, Ordering::SeqCst);
         log(&format!("SESSION open {id}"));
-        // Like a new shell: the layout shows it first, so its view is created on screen at a real size.
+        // Like a new shell: it is in the window's list (a page may start only those) and the layout shows it first, so its view is
+        // created on screen at a real size.
+        shells_lock().adopt(id, "pwsh");
         layout_lock().place_new(id);
         push_layout();
         wv::post(&serde_json::json!({ "t": "open", "s": id }).to_string());
@@ -1792,6 +1794,7 @@ unsafe fn run_action(hwnd: HWND, act: &str) {
         let id: u32 = v.parse().unwrap_or(1);
         log(&format!("SESSION close {id}"));
         pty::close(id);
+        shells_lock().remove(id);
         let others: Vec<u32> = pty::session_ids().into_iter().filter(|s| *s != id).collect();
         layout_lock().remove(id, &others, 0);
         push_layout();
