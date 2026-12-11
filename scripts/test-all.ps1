@@ -624,7 +624,7 @@ function Suite-Ui {
       if (-not (OverApp $x $y)) { $script:uiClickSkipped++; Warn 'ui' "a click at $x,$y was not made: the window under that point is not HUDshell's"; return }
       [GT]::MoveTo($ox + $x, $oy + $y); Start-Sleep -Milliseconds 250; [GT]::MouseDown(); Start-Sleep -Milliseconds 120; [GT]::MouseUp(); Start-Sleep -Milliseconds 600
     }
-    $cw = 8.4; $b0 = 327; $by = 82
+    $cw = 8.4; $b0 = 327; $by = 102   # the panel opens below the tab strip, which is showing here
     $before = [GT]::Alpha($h)
     Click ([int]($b0 + 4.5 * $cw)) $by
     $a1 = [GT]::Alpha($h)
@@ -640,9 +640,9 @@ function Suite-Ui {
     $a3 = [GT]::Alpha($h)
     Check 'ui' 'dragging across the bar changes the value' ($a3 -gt 150) "after drag alpha $a3"
     $t0 = @(Cut $log $n | Where-Object { $_ -match 'colour theme ->' }).Count
-    Click 459 101
+    Click 459 121
     Check 'ui' 'clicking the colour arrow steps the theme' (@(Cut $log $n | Where-Object { $_ -match 'colour theme ->' }).Count -eq $t0 + 1)
-    Click 315 246   # [close] is on line 11 of the panel (4 more lines than before: 2 rows and 2 key-help lines, about 18.2 px each): 82 + 9 x 18.2
+    Click 315 266   # [close] is on line 11 of the panel, about 18.2 px a line: 102 + 9 x 18.2
     Check 'ui' 'clicking [close] closes the panel and returns focus' ((@(Cut $log $n | Where-Object { $_ -match 'settings panel closed' }).Count -ge 1) -and -not [GT]::IsFg($h))
     [GT]::Hotkey(0x53); Start-Sleep -Milliseconds 1200
     if ([GT]::IsFg($h)) {

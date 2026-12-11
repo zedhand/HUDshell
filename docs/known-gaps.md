@@ -147,9 +147,7 @@ per-window values until HUDshell quits.
 - GitHub private vulnerability reporting (linked from the issue template and CONTRIBUTING) has been enabled in the
   repository settings by the owner; the report flow itself has not been exercised.
 
-## Changes of 2026-12-06 and 2026-12-10: input suites not yet run
+## Changes of 2026-12-06 and 2026-12-10
 
-Fixes to log path masking, settings parsing and saving, saved-session validation, terminal input limits, shell moves between
-windows, renderer reload and the test runner, then pane spacing and popup placement. The suites without real input passed
-on 2026-12-10 (see test-results.md). The suites that use the real keyboard, mouse or clipboard have not been run since.
-The new spacing has not been checked by eye.
+The suites with and without real input passed on 2026-12-10 (see test-results.md). `autotest`, `real`, `cost`, `costwin`,
+`soak` and the manual suites have not been run since these changes. The new pane spacing has not been checked by eye.

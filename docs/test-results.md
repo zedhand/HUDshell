@@ -4,6 +4,14 @@ Machine: Windows 11 build 26300, WebView2 Runtime 157.x, Rust 1.99 (MSVC), Power
 Codex CLI 0.170.0, three displays (all at 100% scaling on 2026-11-26). Latest full regression: 2026-11-26 with `scripts/test-all.ps1` (506 pass, 3 fail, 6 warnings; the three fails are fixed, see the next section).
 "Tested" means observed in a log, a cell-text dump or a screenshot; anything not listed is in [known-gaps.md](known-gaps.md).
 
+## Suites with real input (2026-12-10)
+
+`config`, `release`, `ui`, `clipboard`, `policy`, `hideshow`, `clickfocus`, `input`, `snap`, `windowsnap`, `tileoff`, `tabsui`,
+`qol`, `keys`, `width`, `dpi` and `kbd`, on commit b020e45: **228 pass, 4 fail, 3 warnings**. The 4 failures were `ui` mouse
+clicks aimed at the settings panel's old position (it now opens below the tab strip); with the click points moved down, `ui`
+gave **33 pass, 0 fail**. Warnings: no monitor with another scaling for `input` and `dpi`, and the known AltGr+Q clash in `kbd`.
+Not run: `autotest` and `real` (they start Claude Code and Codex), `cost`, `costwin`, `soak` and the manual suites.
+
 ## Suites without real input (2026-12-10)
 
 Run on the left monitor (150% scaling) with a temporary local change to the runner (windows placed there, no key-catching
