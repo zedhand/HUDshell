@@ -22,9 +22,9 @@
   #e-bl { bottom: 0; left: 0; width: 10px; height: 10px; cursor: nesw-resize; }
   #drag::after { content: ''; display: block; width: 38px; height: 3px; border-radius: 2px;
                  background: currentColor; opacity: 0.22; margin: 9px auto 0; }
-  #term { position: absolute; top: 22px; left: 6px; right: 0; bottom: 4px; }
+  #term { position: absolute; top: 22px; left: 6px; right: 6px; bottom: 6px; }
   /* Tab strip: one label per shell. Shown according to the `tabs` setting (auto / always / overlay). */
-  #tabs { display: none; position: absolute; top: 22px; left: 6px; right: 0; height: calc(20px * var(--ui)); overflow: hidden; white-space: nowrap;
+  #tabs { display: none; position: absolute; top: 22px; left: 6px; right: 6px;height: calc(20px * var(--ui)); overflow: hidden; white-space: nowrap;
           font: calc(12px * var(--ui)) / calc(20px * var(--ui)) "Cascadia Mono", Consolas, monospace; color: var(--fg); user-select: none; }
   body.tabs-on #tabs { display: flex; }
   body.tabs-on #term { top: calc(22px + 20px * var(--ui)); }
@@ -36,7 +36,7 @@
   #tabs .tab input { font: inherit; color: inherit; background: transparent; border: 0; border-bottom: 1px solid var(--fg); outline: 0; width: 12em; padding: 0; }
   #tabs .tab .mark.bang { font-weight: 700; }
   /* Shell list overlay (quick glance) and profile picker: plain text boxes like the settings panel. */
-  #shells, #picker { display: none; position: absolute; top: 34px; left: 50%; transform: translateX(-50%); z-index: 12; margin: 0;
+  #shells, #picker { display: none; position: absolute; top: 28px;left: 50%; transform: translateX(-50%); z-index: 12; margin: 0;
                      padding: 8px 14px; border: 1px solid var(--fg); font: calc(14px * var(--ui))/1.35 "Cascadia Mono", Consolas, monospace;
                      color: var(--fg); background: var(--bg); white-space: pre; user-select: none; max-width: 90%; overflow: hidden; }
   #shells.open, #picker.open { display: block; }
@@ -46,6 +46,8 @@
   /* Split panes: a faint frame on each, a brighter one on the pane that has the keyboard, a small name. */
   .pane.split::after { content: ''; position: absolute; inset: 0; border: 1px solid var(--fg); opacity: .14; pointer-events: none; z-index: 5; }
   .pane.split.focus::after { opacity: .6; }
+  /* Keeps text off the frame and the first row below the name. The fit addon subtracts this padding. */
+  .pane.split .xterm { padding: calc(14px * var(--ui)) 4px 2px; }
   .pane .plabel { position: absolute; top: 0; right: 4px; z-index: 6; font: calc(11px * var(--ui))/calc(14px * var(--ui)) "Cascadia Mono", Consolas, monospace;
                   color: var(--fg); opacity: .55; pointer-events: none; white-space: nowrap; }
   .pane.empty { display: flex; align-items: center; justify-content: center; text-align: center; white-space: pre; color: var(--fg);
@@ -59,6 +61,7 @@
               font: calc(14px * var(--ui))/1.3 "Cascadia Mono", Consolas, monospace; color: var(--fg); background: var(--bg);
               white-space: pre; user-select: none; cursor: default; }
   #settings.open { display: block; }
+  body.tabs-on :is(#settings, #shells, #picker) { top: calc(28px + 20px * var(--ui)); }
   #settings .k { opacity: .6; }
   #settings .c { cursor: pointer; }
   #settings .c:hover { text-decoration: underline; }

@@ -3173,7 +3173,9 @@ fn move_active_shell_to_next_window() {
         wv::post("{\"t\":\"flash\",\"text\":\"there is only one window\"}");
         return;
     }
-    begin_move(shells_lock().active(), MoveKind::ToNext);
+    // bound first: passed inline, the lock would still be held when begin_move takes it again (a hang)
+    let id = shells_lock().active();
+    begin_move(id, MoveKind::ToNext);
 }
 
 /// The move into the next window itself (after the snapshot, see `begin_move`).

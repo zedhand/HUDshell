@@ -4,6 +4,14 @@ Machine: Windows 11 build 26300, WebView2 Runtime 157.x, Rust 1.99 (MSVC), Power
 Codex CLI 0.170.0, three displays (all at 100% scaling on 2026-11-26). Latest full regression: 2026-11-26 with `scripts/test-all.ps1` (506 pass, 3 fail, 6 warnings; the three fails are fixed, see the next section).
 "Tested" means observed in a log, a cell-text dump or a screenshot; anything not listed is in [known-gaps.md](known-gaps.md).
 
+## Suites without real input (2026-12-10)
+
+Run on the left monitor (150% scaling) with a temporary local change to the runner (windows placed there, no key-catching
+window). First run: 219 pass, 9 fail, 1 warning. All 9 failures were `winmove`: the move-shell action locked the shell list
+twice and hung HUDshell (introduced by the 2026-12-06 changes), now fixed. After the fix and the pane spacing changes, the 19
+desktop suites without real input gave **227 pass, 0 fail, 1 warning** (`place` had no other scaling to test against), with
+113 unit and property tests and clippy passing.
+
 ## Static regression and dependency checks (2026-12-06)
 
 On Rust 1.100.0 MSVC and portable PowerShell 7.6.10, `cargo test --locked` passed **104 tests**. Clippy passed for all targets in the normal and harness builds. The harness build and locked, path-remapped release Cargo build succeeded with the existing generated assets. `-Suite static` passed **20 checks, 0 failures, 0 warnings**. Both desktop test logs retained their names, lengths and modification times. The npm production audit reported zero vulnerabilities. `cargo audit --no-fetch` returned no findings against its cached advisory database and warned that it could not lock the local crates.io index. The clean npm install and asset-generation path, desktop suites and updated GitHub workflow were outside this run.
